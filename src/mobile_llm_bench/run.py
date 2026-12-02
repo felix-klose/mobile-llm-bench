@@ -7,8 +7,9 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from json import JSONDecodeError
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +30,108 @@ UNIT_MODULE = "mobile_llm_bench.unit"
 # How to launch a unit's child process. A run takes this as an argument so that orchestration can be
 # exercised without a device, and so that a test can stand in a child of its own.
 ChildCommand = Callable[["Plan", str], list[str]]
+
+
+@dataclass(frozen=True)
+class Fingerprint:
+    """What a results directory says its numbers belong to.
+
+    The response cache is keyed by request alone, so it cannot tell a directory that two models, two
+    revisions or two sets of generation arguments contributed to. This record is the only identity a
+    results directory has.
+    """
+
+    model: str
+    # The hub revision the model was loaded from, which `--model-args revision=...` sets.
+    revision: str | None
+    precision: str
+    runner: str
+    model_args: Mapping[str, str]
+    harness: Mapping[str, Any]
+
+    @classmethod
+    def of(cls, plan: Plan) -> Fingerprint:
+        return cls(
+            model=plan.model,
+            revision=plan.model_args.get("revision"),
+            precision=plan.precision,
+            runner=plan.runner,
+            model_args=dict(plan.model_args),
+            harness={"version": plan.harness.version, "commit": plan.harness.commit},
+        )
+
+    @classmethod
+    def read(cls, results_dir: Path) -> Fingerprint | None:
+        """What a results directory recorded, or `None` if it has no record yet."""
+        path = Path(results_dir) / FINGERPRINT_NAME
+        if not path.exists():
+            return None
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            return cls(
+                model=record["model"],
+                revision=record.get("revision"),
+                precision=record["precision"],
+                runner=record["runner"],
+                model_args=dict(record["model_args"]),
+                harness=dict(record["harness"]),
+            )
+        except (JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise FingerprintMismatch(
+                results_dir, [f"{FINGERPRINT_NAME} is not a fingerprint this run can read: {exc}"]
+            ) from exc
+
+    def record(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "revision": self.revision,
+            "precision": self.precision,
+            "runner": self.runner,
+            "model_args": dict(self.model_args),
+            "harness": dict(self.harness),
+        }
+
+    def differences(self, current: Fingerprint) -> tuple[str, ...]:
+        """How this record differs from what a run is about to evaluate, field by field.
+
+        The harness identity is recorded but not gated: what a directory's numbers belong to is its
+        target model, revision, precision label and model arguments.
+        """
+        found = [
+            f"{field}: {_show(getattr(self, field))} -> {_show(getattr(current, field))}"
+            for field in ("model", "revision", "precision")
+            if getattr(self, field) != getattr(current, field)
+        ]
+        # The revision is reported above, under its own name.
+        keys = (set(self.model_args) | set(current.model_args)) - {"revision"}
+        found.extend(
+            f"model_args.{key}: {_show(self.model_args.get(key))}"
+            f" -> {_show(current.model_args.get(key))}"
+            for key in sorted(keys)
+            if self.model_args.get(key) != current.model_args.get(key)
+        )
+        return tuple(found)
+
+
+class FingerprintMismatch(RuntimeError):
+    """A results directory that already holds a different benchmark run than the one asked for."""
+
+    def __init__(self, results_dir: Path, differences: Sequence[str]) -> None:
+        self.results_dir = Path(results_dir)
+        self.differences = tuple(differences)
+        super().__init__(self.describe())
+
+    def describe(self) -> str:
+        lines = [
+            f"{self.results_dir} does not describe this benchmark run:",
+            *(f"  {difference}" for difference in self.differences),
+            "nothing was evaluated; rerun with --force to overwrite the record and reuse it",
+        ]
+        return "\n".join(lines)
+
+
+def _show(value: Any) -> str:
+    return "unset" if value is None else str(value)
 
 
 @dataclass(frozen=True)
@@ -62,30 +165,46 @@ class UnitFailure:
 
 @dataclass(frozen=True)
 class RunOutcome:
-    """What a run got through, and what it did not."""
+    """What a run got through, what it found already done, and what it did not get to."""
 
     completed: tuple[str, ...]
     failure: UnitFailure | None
+    # Units whose result file was already there: a repeated invocation pays nothing for them.
+    skipped: tuple[str, ...] = ()
 
 
 def run_benchmark(
     plan: Plan,
     *,
     child_command: ChildCommand | None = None,
+    force: bool = False,
     report: Callable[[str], None] | None = None,
 ) -> RunOutcome:
-    """Evaluate every unit of a run in a child process of its own, stopping at the first failure."""
+    """Evaluate the units of a run a process each, skipping the ones already evaluated.
+
+    A repeated invocation continues where the last one stopped, so an interrupted or extended run
+    pays only for what it has not got. `force` ignores what the directory already holds and
+    evaluates every planned unit again.
+    """
     child_command = child_command or build_child_command
     results_dir = plan.results_dir
     results_dir.mkdir(parents=True, exist_ok=True)
-    # The fingerprint goes down before any inference, so even an interrupted directory says what
-    # it is.
+    # The directory's identity is settled before any inference, so a directory shared by two
+    # configurations is refused while refusing is still free, and an interrupted directory still
+    # says what it is.
+    check_fingerprint(plan, results_dir, force=force)
     write_fingerprint(plan, results_dir)
 
     environment = child_environment()
     completed: list[str] = []
+    skipped: list[str] = []
     for position, unit in enumerate(plan.units, start=1):
         files = unit_files(results_dir, unit)
+        if not force and files.results.exists():
+            skipped.append(unit)
+            if report is not None:
+                report(f"[{position}/{len(plan.units)}] {unit} (already evaluated, skipped)")
+            continue
         if report is not None:
             report(f"[{position}/{len(plan.units)}] {unit}")
         command = child_command(plan, unit)
@@ -100,12 +219,12 @@ def run_benchmark(
                 check=False,
             )
         if child.returncode != 0:
-            return _halted(completed, unit, files.log, child.returncode, command)
+            return _halted(completed, skipped, unit, files.log, child.returncode, command)
         # The results file is what says a unit finished, so it is what has to be there.
         if not files.results.exists():
-            return _halted(completed, unit, files.log, None, command)
+            return _halted(completed, skipped, unit, files.log, None, command)
         completed.append(unit)
-    return RunOutcome(completed=tuple(completed), failure=None)
+    return RunOutcome(completed=tuple(completed), failure=None, skipped=tuple(skipped))
 
 
 def build_child_command(plan: Plan, unit: str) -> list[str]:
@@ -139,13 +258,14 @@ def child_environment() -> dict[str, str]:
 
 def _halted(
     completed: list[str],
+    skipped: list[str],
     unit: str,
     log: Path,
     exit_code: int | None,
     command: list[str],
 ) -> RunOutcome:
     failure = UnitFailure(unit=unit, log=log, exit_code=exit_code, command=command)
-    return RunOutcome(completed=tuple(completed), failure=failure)
+    return RunOutcome(completed=tuple(completed), failure=failure, skipped=tuple(skipped))
 
 
 def cache_prefix(results_dir: Path) -> Path:
@@ -162,19 +282,27 @@ def unit_files(results_dir: Path, unit: str) -> UnitFiles:
     )
 
 
+def check_fingerprint(plan: Plan, results_dir: Path, *, force: bool = False) -> None:
+    """Refuse a results directory that recorded a different run, unless the user forces it."""
+    try:
+        recorded = Fingerprint.read(results_dir)
+    except FingerprintMismatch:
+        # A record that cannot be read says nothing in favour of the directory, but forcing is the
+        # way out of it, so it must not be a dead end either.
+        if not force:
+            raise
+        return
+    if recorded is None:
+        return
+    differences = recorded.differences(Fingerprint.of(plan))
+    if differences and not force:
+        raise FingerprintMismatch(results_dir, differences)
+
+
 def write_fingerprint(plan: Plan, results_dir: Path) -> Path:
     """Record what this invocation is about to put in a results directory."""
     path = Path(results_dir) / FINGERPRINT_NAME
-    _replace_with_json(
-        path,
-        {
-            "model": plan.model,
-            "precision": plan.precision,
-            "runner": plan.runner,
-            "model_args": dict(plan.model_args),
-            "harness": {"version": plan.harness.version, "commit": plan.harness.commit},
-        },
-    )
+    _replace_with_json(path, Fingerprint.of(plan).record())
     return path
 
 

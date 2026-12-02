@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 
 from mobile_llm_bench.cli import main
-from mobile_llm_bench.run import RunOutcome
+from mobile_llm_bench.plan import build_plan
+from mobile_llm_bench.run import RunOutcome, write_fingerprint
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -159,3 +160,82 @@ def test_the_module_entry_point_plans_without_a_cuda_device():
     assert result.returncode == 0, result.stderr
     assert "results/Qwen/Qwen2.5-0.5B/4bit" in result.stdout
     assert "leaderboard_math_hard" in result.stdout
+
+
+def record_a_fingerprint(results_root, *, model_args=None):
+    """Put a run.json where the CLI's next invocation will look for it."""
+    plan = build_plan("Qwen/Qwen2.5-0.5B", "4bit", results_root=results_root, model_args=model_args)
+    write_fingerprint(plan, plan.results_dir)
+    return plan
+
+
+def test_a_directory_that_recorded_another_run_is_refused_before_evaluating(tmp_path, capsys):
+    plan = record_a_fingerprint(tmp_path, model_args={"dtype": "bfloat16"})
+
+    exit_code = main(
+        [
+            "run",
+            "--model",
+            "Qwen/Qwen2.5-0.5B",
+            "--precision",
+            "4bit",
+            "--results-root",
+            str(tmp_path),
+            "--model-args",
+            "dtype=float16",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code != 0
+    assert "model_args.dtype: bfloat16 -> float16" in captured.err
+    assert "--force" in captured.err
+    assert not list(plan.results_dir.glob("*.log")), "no unit may be evaluated before a refusal"
+
+
+def test_the_cli_forces_the_run_only_when_asked(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_run(plan, **kwargs):
+        seen.append(kwargs)
+        return RunOutcome(completed=(), failure=None)
+
+    monkeypatch.setattr("mobile_llm_bench.cli.run_benchmark", fake_run)
+    base = [
+        "run",
+        "--model",
+        "Qwen/Qwen2.5-0.5B",
+        "--precision",
+        "4bit",
+        "--results-root",
+        str(tmp_path),
+    ]
+
+    assert main(base) == 0
+    assert main([*base, "--force"]) == 0
+
+    assert [kwargs.get("force") for kwargs in seen] == [False, True]
+
+
+def test_a_run_with_nothing_left_to_evaluate_succeeds(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(
+        "mobile_llm_bench.cli.run_benchmark",
+        lambda plan, **kwargs: RunOutcome(completed=(), failure=None, skipped=plan.units),
+    )
+
+    exit_code = main(
+        [
+            "run",
+            "--model",
+            "Qwen/Qwen2.5-0.5B",
+            "--precision",
+            "4bit",
+            "--results-root",
+            str(tmp_path),
+        ]
+    )
+    out = capsys.readouterr().out
+
+    assert exit_code == 0
+    assert "nothing to evaluate" in out
+    assert "6" in out

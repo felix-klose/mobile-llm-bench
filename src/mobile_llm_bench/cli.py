@@ -9,7 +9,7 @@ from collections.abc import Sequence
 
 from mobile_llm_bench import plan as planning
 from mobile_llm_bench.plan import PRECISION_FLAGS, Plan
-from mobile_llm_bench.run import run_benchmark
+from mobile_llm_bench.run import FingerprintMismatch, run_benchmark
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,6 +57,14 @@ def _add_run_arguments(run: argparse.ArgumentParser) -> None:
         help="evaluate only these evaluation units of the taskgroup",
     )
     run.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "evaluate units that are already done again, and reuse a results directory that "
+            "recorded a different model, revision, precision label or set of model arguments"
+        ),
+    )
+    run.add_argument(
         "--dry-run",
         action="store_true",
         help="print the plan without loading weights, touching a device or downloading datasets",
@@ -85,12 +93,16 @@ def _run(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(render_plan(plan))
         return 0
-    return _execute(plan)
+    return _execute(plan, force=args.force)
 
 
-def _execute(plan: Plan) -> int:
+def _execute(plan: Plan, *, force: bool) -> int:
     try:
-        outcome = run_benchmark(plan, report=lambda line: print(line, flush=True))
+        outcome = run_benchmark(plan, force=force, report=lambda line: print(line, flush=True))
+    except FingerprintMismatch as refusal:
+        # Nothing has been evaluated: the directory belongs to a different configuration.
+        print(f"error: {refusal.describe()}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         # The response cache keeps every request answered so far; saying so is the useful part.
         print(f"\ninterrupted; {plan.results_dir} keeps what was answered", file=sys.stderr)
@@ -100,10 +112,18 @@ def _execute(plan: Plan) -> int:
         print(f"error: {failure.describe()}", file=sys.stderr)
         print(f"rerun it with: {shlex.join(failure.command)}", file=sys.stderr)
         return 1
-    print(
-        f"evaluated {len(outcome.completed)} evaluation {_unit_word(len(outcome.completed))} "
-        f"in {plan.results_dir}"
-    )
+    evaluated, skipped = len(outcome.completed), len(outcome.skipped)
+    if evaluated:
+        print(f"evaluated {evaluated} evaluation {_unit_word(evaluated)} in {plan.results_dir}")
+        if skipped:
+            print(f"skipped {skipped} already evaluated {_unit_word(skipped)}")
+    elif skipped:
+        print(
+            f"nothing to evaluate: {skipped} evaluation {_unit_word(skipped)} "
+            f"already in {plan.results_dir}"
+        )
+    else:
+        print(f"nothing to evaluate in {plan.results_dir}")
     return 0
 
 

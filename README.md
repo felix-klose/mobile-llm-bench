@@ -55,6 +55,13 @@ Without `--dry-run` the run evaluates every unit, each in a process of its own, 
 `<unit>.log`; `run.json` records what filled the directory. A unit that cannot be evaluated stops
 the run with a non-zero exit code, naming the unit, its log and the command that re-runs it by hand.
 Interrupting a run keeps the cache, so the responses already answered are not paid for twice.
+Re-running the same command resumes: a unit whose `<unit>.json` is already there is skipped, so an
+interrupted or extended run pays only for what it has not got.
+
+The response cache carries no identity of the model that filled it, so `run.json` is compared before
+any inference: a directory that recorded a different model, revision, precision label or set of
+model arguments is refused, naming the field that differs. `--force` accepts the mismatch, rewrites
+`run.json` and evaluates every planned unit again.
 
 ```bash
 python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit

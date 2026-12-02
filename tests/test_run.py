@@ -10,7 +10,9 @@ from fakes import fake_results
 from mobile_llm_bench import unit
 from mobile_llm_bench.plan import LEADERBOARD_GROUP, build_plan, harness_identity
 from mobile_llm_bench.run import (
+    FingerprintMismatch,
     build_child_command,
+    cache_prefix,
     run_benchmark,
     write_fingerprint,
     write_unit_results,
@@ -63,14 +65,20 @@ def test_a_unit_without_its_per_sample_scores_does_not_look_finished(tmp_path):
     assert not (tmp_path / "leaderboard_bbh.json").exists()
 
 
-def a_plan(results_root, *, units=("leaderboard_bbh", "leaderboard_gpqa"), model_args=None):
+def a_plan(
+    results_root,
+    *,
+    units=("leaderboard_bbh", "leaderboard_gpqa"),
+    model_args=None,
+    precision="4bit",
+):
     """A plan for a stub taskgroup, so no dataset is ever loaded by these tests."""
     index = {
         LEADERBOARD_GROUP: SimpleNamespace(cfg={"group": LEADERBOARD_GROUP, "task": list(units)})
     }
     return build_plan(
         "Qwen/Qwen2.5-0.5B",
-        "4bit",
+        precision,
         results_root=results_root,
         model_args=model_args,
         task_manager=SimpleNamespace(task_index=index),
@@ -304,3 +312,132 @@ def test_a_child_killed_part_way_through_leaves_a_cache_the_next_run_builds_on(t
 
     assert second.failure is None
     assert second.completed == ("leaderboard_bbh",)
+
+
+def test_re_invoking_a_finished_run_evaluates_nothing(stub_child, tmp_path):
+    plan = a_plan(tmp_path)
+    run_benchmark(plan, child_command=stub_child.build)
+    stub_child.trace.unlink()
+
+    outcome = run_benchmark(plan, child_command=stub_child.build)
+
+    assert outcome.failure is None
+    assert outcome.completed == ()
+    assert outcome.skipped == plan.units
+    assert not stub_child.trace.exists(), "no child process should have been started"
+
+
+def test_re_invoking_a_partly_finished_run_evaluates_only_what_is_missing(
+    stub_child, tmp_path, monkeypatch
+):
+    plan = a_plan(tmp_path)
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_gpqa")
+    first = run_benchmark(plan, child_command=stub_child.build)
+    assert first.completed == ("leaderboard_bbh",)
+    monkeypatch.delenv("STUB_FAIL")
+    stub_child.trace.unlink()
+
+    second = run_benchmark(plan, child_command=stub_child.build)
+
+    assert second.failure is None
+    assert second.completed == ("leaderboard_gpqa",)
+    assert second.skipped == ("leaderboard_bbh",)
+    assert [event[1] for event in stub_events(stub_child)] == [
+        "leaderboard_gpqa",
+        "leaderboard_gpqa",
+    ]
+
+
+def test_forcing_a_rerun_evaluates_the_finished_units_again(stub_child, tmp_path):
+    plan = a_plan(tmp_path)
+    run_benchmark(plan, child_command=stub_child.build)
+    stub_child.trace.unlink()
+
+    outcome = run_benchmark(plan, child_command=stub_child.build, force=True)
+
+    assert outcome.skipped == ()
+    assert outcome.completed == plan.units
+    assert stub_child.trace.exists(), "every unit has to be evaluated again"
+
+
+def test_a_directory_holding_a_different_run_is_refused_before_any_inference(stub_child, tmp_path):
+    plan = a_plan(tmp_path)
+    run_benchmark(plan, child_command=stub_child.build)
+    stub_child.trace.unlink()
+    # The same directory, now asked for a different revision of the same model.
+    reinterpreted = a_plan(tmp_path, model_args={"revision": "1a2b3c4"})
+
+    with pytest.raises(FingerprintMismatch) as excinfo:
+        run_benchmark(reinterpreted, child_command=stub_child.build)
+
+    assert "revision" in excinfo.value.describe()
+    assert "1a2b3c4" in excinfo.value.describe()
+    assert not stub_child.trace.exists(), "nothing may be evaluated before the refusal"
+
+
+def test_a_different_model_argument_is_named_in_the_refusal(stub_child, tmp_path):
+    plan = a_plan(tmp_path, model_args={"dtype": "bfloat16"})
+    run_benchmark(plan, child_command=stub_child.build)
+    stub_child.trace.unlink()
+
+    with pytest.raises(FingerprintMismatch) as excinfo:
+        run_benchmark(
+            a_plan(tmp_path, model_args={"dtype": "float16"}), child_command=stub_child.build
+        )
+
+    assert "model_args.dtype: bfloat16 -> float16" in excinfo.value.describe()
+    recorded = json.loads((plan.results_dir / "run.json").read_text())
+    assert recorded["model_args"]["dtype"] == "bfloat16", "a refusal must leave the record alone"
+
+
+def test_a_fingerprint_recording_another_precision_label_is_refused(stub_child, tmp_path):
+    plan = a_plan(tmp_path)
+    # The record a directory would carry if an 8-bit run had written into it.
+    write_fingerprint(a_plan(tmp_path / "elsewhere", precision="8bit"), plan.results_dir)
+
+    with pytest.raises(FingerprintMismatch) as excinfo:
+        run_benchmark(plan, child_command=stub_child.build)
+
+    assert "precision: 8bit -> 4bit" in excinfo.value.describe()
+
+
+def test_forcing_past_a_mismatch_records_what_the_directory_now_holds(stub_child, tmp_path):
+    recorded = a_plan(tmp_path, model_args={"revision": "1a2b3c4"})
+    run_benchmark(recorded, child_command=stub_child.build)
+    current = a_plan(tmp_path)
+
+    run_benchmark(current, child_command=stub_child.build, force=True)
+
+    record = json.loads((current.results_dir / "run.json").read_text())
+    assert record["revision"] is None
+    # The directory now belongs to the current configuration, so a further invocation is free.
+    assert run_benchmark(current, child_command=stub_child.build).skipped == current.units
+
+
+def test_two_precision_labels_never_share_a_results_directory_or_a_cache(stub_child, tmp_path):
+    four_bit, eight_bit = a_plan(tmp_path), a_plan(tmp_path, precision="8bit")
+
+    run_benchmark(four_bit, child_command=stub_child.build)
+    outcome = run_benchmark(eight_bit, child_command=stub_child.build)
+
+    assert not four_bit.results_dir.is_relative_to(eight_bit.results_dir)
+    assert outcome.skipped == (), "the 4-bit units are not done for the 8-bit run"
+    assert cache_prefix(four_bit.results_dir) != cache_prefix(eight_bit.results_dir)
+    for plan in (four_bit, eight_bit):
+        record = json.loads((plan.results_dir / "run.json").read_text())
+        assert record["precision"] == plan.precision
+
+
+def test_a_record_that_cannot_be_read_is_refused_and_force_replaces_it(stub_child, tmp_path):
+    plan = a_plan(tmp_path)
+    plan.results_dir.mkdir(parents=True)
+    (plan.results_dir / "run.json").write_text("{ half a record", encoding="utf-8")
+
+    with pytest.raises(FingerprintMismatch) as excinfo:
+        run_benchmark(plan, child_command=stub_child.build)
+    assert "run.json" in excinfo.value.describe()
+
+    outcome = run_benchmark(plan, child_command=stub_child.build, force=True)
+
+    assert outcome.completed == plan.units
+    assert json.loads((plan.results_dir / "run.json").read_text())["model"] == "Qwen/Qwen2.5-0.5B"

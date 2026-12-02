@@ -13,8 +13,8 @@ two revisions or two sets of generation arguments.
 
 **Status:** ready-for-agent
 
-- [ ] Re-invoking a completed run evaluates nothing and exits successfully.
-- [ ] Re-invoking a partially completed run evaluates only the missing units.
-- [ ] A fingerprint mismatch — different revision, different model args, different precision label — aborts before any inference, naming the field that differs.
-- [ ] Forcing past the mismatch overwrites the recorded fingerprint so the directory describes what it now contains.
-- [ ] Two benchmark runs of the same model at different precision labels never share a results directory or a cache.
+- [x] Re-invoking a completed run evaluates nothing and exits successfully.
+- [x] Re-invoking a partially completed run evaluates only the missing units.
+- [x] A fingerprint mismatch — different revision, different model args, different precision label — aborts before any inference, naming the field that differs.
+- [x] Forcing past the mismatch overwrites the recorded fingerprint so the directory describes what it now contains.
+- [x] Two benchmark runs of the same model at different precision labels never share a results directory or a cache.
