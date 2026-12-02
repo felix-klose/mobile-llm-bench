@@ -109,7 +109,7 @@ def test_a_run_without_dry_run_evaluates_the_planned_units(tmp_path, capsys, mon
 
 
 def test_a_unit_that_cannot_be_evaluated_fails_the_run_and_names_itself(tmp_path, capsys):
-    """A real child process, which cannot load this model, so the run reports it rather than a score."""
+    """A real child, which cannot load this model: the run reports it rather than a score."""
     exit_code = main(
         [
             "run",

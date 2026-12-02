@@ -12,8 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from lm_eval.utils import handle_non_serializable
-
 if TYPE_CHECKING:
     from mobile_llm_bench.plan import Plan
 
@@ -30,7 +28,7 @@ UNIT_MODULE = "mobile_llm_bench.unit"
 
 # How to launch a unit's child process. A run takes this as an argument so that orchestration can be
 # exercised without a device, and so that a test can stand in a child of its own.
-ChildCommand = Callable[["Plan", str, Path], list[str]]
+ChildCommand = Callable[["Plan", str], list[str]]
 
 
 @dataclass(frozen=True)
@@ -50,6 +48,8 @@ class UnitFailure:
     log: Path
     # `None` when the child exited cleanly but left no result behind.
     exit_code: int | None
+    # The exact command that produced the failure, so the unit can be run again by hand.
+    command: list[str]
 
     def describe(self) -> str:
         if self.exit_code is None:
@@ -67,10 +67,6 @@ class RunOutcome:
     completed: tuple[str, ...]
     failure: UnitFailure | None
 
-    @property
-    def ok(self) -> bool:
-        return self.failure is None
-
 
 def run_benchmark(
     plan: Plan,
@@ -82,7 +78,8 @@ def run_benchmark(
     child_command = child_command or build_child_command
     results_dir = plan.results_dir
     results_dir.mkdir(parents=True, exist_ok=True)
-    # The fingerprint goes down before any inference: an interrupted directory still says what it is.
+    # The fingerprint goes down before any inference, so even an interrupted directory says what
+    # it is.
     write_fingerprint(plan, results_dir)
 
     environment = child_environment()
@@ -91,28 +88,28 @@ def run_benchmark(
         files = unit_files(results_dir, unit)
         if report is not None:
             report(f"[{position}/{len(plan.units)}] {unit}")
+        command = child_command(plan, unit)
         with files.log.open("w", encoding="utf-8") as log:
             # One unit at a time, each in a process that has exited before the next one starts:
             # bitsandbytes VRAM does not come back reliably within one process.
             child = subprocess.run(
-                child_command(plan, unit, results_dir),
+                command,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 env=environment,
                 check=False,
             )
         if child.returncode != 0:
-            failure = UnitFailure(unit=unit, log=files.log, exit_code=child.returncode)
-            return RunOutcome(completed=tuple(completed), failure=failure)
+            return _halted(completed, unit, files.log, child.returncode, command)
+        # The results file is what says a unit finished, so it is what has to be there.
         if not files.results.exists():
-            failure = UnitFailure(unit=unit, log=files.log, exit_code=None)
-            return RunOutcome(completed=tuple(completed), failure=failure)
+            return _halted(completed, unit, files.log, None, command)
         completed.append(unit)
     return RunOutcome(completed=tuple(completed), failure=None)
 
 
-def build_child_command(plan: Plan, unit: str, results_dir: Path) -> list[str]:
-    """The command that evaluates one unit: everything the child needs, nothing from this process."""
+def build_child_command(plan: Plan, unit: str) -> list[str]:
+    """The command that evaluates one unit: everything it needs, nothing from this process."""
     return [
         sys.executable,
         "-m",
@@ -122,7 +119,7 @@ def build_child_command(plan: Plan, unit: str, results_dir: Path) -> list[str]:
         "--model-args",
         json.dumps(dict(plan.model_args), sort_keys=True),
         "--results-dir",
-        str(results_dir),
+        str(plan.results_dir),
     ]
 
 
@@ -138,6 +135,17 @@ def child_environment() -> dict[str, str]:
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = package_root if not existing else os.pathsep.join([package_root, existing])
     return env
+
+
+def _halted(
+    completed: list[str],
+    unit: str,
+    log: Path,
+    exit_code: int | None,
+    command: list[str],
+) -> RunOutcome:
+    failure = UnitFailure(unit=unit, log=log, exit_code=exit_code, command=command)
+    return RunOutcome(completed=tuple(completed), failure=failure)
 
 
 def cache_prefix(results_dir: Path) -> Path:
@@ -176,7 +184,8 @@ def write_unit_results(results: Mapping[str, Any], results_dir: Path, unit: str)
     scores = dict(results)
     samples = scores.pop("samples", None) or {}
 
-    _replace_with_json(files.results, scores)
+    # The results file is what marks a unit finished, so it goes down last: a crash in between
+    # must not leave a unit that looks complete without its per-sample scores.
     _replace_with_json_lines(
         files.samples,
         [
@@ -185,6 +194,7 @@ def write_unit_results(results: Mapping[str, Any], results_dir: Path, unit: str)
             for sample in task_samples
         ],
     )
+    _replace_with_json(files.results, scores)
     return files
 
 
@@ -196,22 +206,25 @@ def _signal_name(number: int) -> str:
 
 
 def _replace_with_json(path: Path, payload: Any) -> None:
+    from lm_eval.utils import handle_non_serializable
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    _replace(
-        path, json.dumps(payload, indent=2, default=handle_non_serializable, ensure_ascii=False)
-    )
+    text = json.dumps(payload, indent=2, default=handle_non_serializable, ensure_ascii=False)
+    _replace_atomically(path, text)
 
 
 def _replace_with_json_lines(path: Path, records: list[Mapping[str, Any]]) -> None:
+    from lm_eval.utils import handle_non_serializable
+
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         json.dumps(record, default=handle_non_serializable, ensure_ascii=False)
         for record in records
     ]
-    _replace(path, "".join(f"{line}\n" for line in lines))
+    _replace_atomically(path, "".join(f"{line}\n" for line in lines))
 
 
-def _replace(path: Path, text: str) -> None:
+def _replace_atomically(path: Path, text: str) -> None:
     """Write through a sibling temp file, so an interrupted write cannot pass for a finished one."""
     pending = path.with_name(f"{path.name}.tmp")
     pending.write_text(text, encoding="utf-8")

@@ -16,18 +16,12 @@ from mobile_llm_bench.plan import RUNNER
 from mobile_llm_bench.run import cache_prefix, write_unit_results
 
 
-def evaluate_unit(
-    *,
-    task: str,
-    model_args: Mapping[str, str],
-    results_dir: Path,
-    runner: str = RUNNER,
-) -> None:
+def evaluate_unit(*, task: str, model_args: Mapping[str, str], results_dir: Path) -> None:
     """Evaluate one unit, leaving its scores in the run's results directory and responses cached."""
     from lm_eval import simple_evaluate
 
     results = simple_evaluate(
-        model=runner,
+        model=RUNNER,
         model_args=dict(model_args),
         tasks=[task],
         use_cache=str(cache_prefix(results_dir)),

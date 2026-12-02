@@ -52,6 +52,17 @@ def test_a_unit_of_several_tasks_names_the_task_of_each_sample(tmp_path):
     }
 
 
+def test_a_unit_without_its_per_sample_scores_does_not_look_finished(tmp_path):
+    # Anything that stops the second file from being written has to leave no result behind, or a
+    # later invocation would skip a unit whose per-sample scores were never dumped.
+    (tmp_path / "leaderboard_bbh.samples.jsonl").mkdir()
+
+    with pytest.raises(OSError):
+        write_unit_results(fake_results(), tmp_path, "leaderboard_bbh")
+
+    assert not (tmp_path / "leaderboard_bbh.json").exists()
+
+
 def a_plan(results_root, *, units=("leaderboard_bbh", "leaderboard_gpqa"), model_args=None):
     """A plan for a stub taskgroup, so no dataset is ever loaded by these tests."""
     index = {
@@ -87,7 +98,7 @@ def test_a_run_records_its_fingerprint_beside_the_cache(tmp_path):
 def test_the_child_command_names_the_unit_and_the_parents_model_args(tmp_path):
     plan = a_plan(tmp_path, model_args={"dtype": "bfloat16"})
 
-    command = build_child_command(plan, "leaderboard_gpqa", plan.results_dir)
+    command = build_child_command(plan, "leaderboard_gpqa")
 
     assert command[:3] == [sys.executable, "-m", "mobile_llm_bench.unit"]
     assert command[command.index("--task") + 1] == "leaderboard_gpqa"
@@ -102,7 +113,7 @@ def test_the_child_command_names_the_unit_and_the_parents_model_args(tmp_path):
 def test_a_units_child_command_rebuilds_that_units_files_on_its_own(monkeypatch, tmp_path):
     """The command is the whole recipe: no parent state, only the plan's own arguments."""
     plan = a_plan(tmp_path, units=("leaderboard_bbh",))
-    command = build_child_command(plan, "leaderboard_bbh", plan.results_dir)
+    command = build_child_command(plan, "leaderboard_bbh")
     monkeypatch.setattr("lm_eval.simple_evaluate", lambda **kwargs: fake_results(*kwargs["tasks"]))
 
     assert unit.main(command[3:]) == 0
@@ -139,8 +150,15 @@ def stub_child(tmp_path, monkeypatch):
     trace = tmp_path / "trace.txt"
     monkeypatch.setenv("STUB_TRACE", str(trace))
 
-    def build(plan, unit, results_dir):
-        return [sys.executable, str(script), "--task", unit, "--results-dir", str(results_dir)]
+    def build(plan, unit):
+        return [
+            sys.executable,
+            str(script),
+            "--task",
+            unit,
+            "--results-dir",
+            str(plan.results_dir),
+        ]
 
     return SimpleNamespace(build=build, trace=trace, script=script, dir=tmp_path)
 
@@ -181,7 +199,7 @@ def test_a_failed_unit_fails_the_run_and_names_itself(stub_child, tmp_path, monk
 
     outcome = run_benchmark(plan, child_command=stub_child.build)
 
-    assert not outcome.ok
+    assert outcome.failure is not None
     assert outcome.failure.unit == "leaderboard_bbh"
     assert outcome.failure.exit_code != 0
     assert "ran out of memory" in outcome.failure.log.read_text()
@@ -232,32 +250,57 @@ sys.stdout.flush()
 os.kill(os.getpid(), signal.SIGKILL)
 """
 
+RESUMING_CHILD = """\
+import json, os, sqlite3, sys
 
-def test_a_child_killed_part_way_through_leaves_a_cache_the_next_run_builds_on(tmp_path):
-    script = tmp_path / "interrupted_child.py"
-    script.write_text(INTERRUPTED_CHILD)
-    plan = a_plan(tmp_path, units=("leaderboard_bbh",))
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+task, results = args["--task"], args["--results-dir"]
+with sqlite3.connect(os.path.join(results, "responses_rank0.db")) as db:
+    answered = db.execute("SELECT value FROM kv WHERE key = 'answered-request'").fetchall()
+if answered != [("a response",)]:
+    print(f"the interrupted run's answer is gone: {answered}", file=sys.stderr)
+    sys.exit(3)
+with open(os.path.join(results, task + ".json"), "w", encoding="utf-8") as written:
+    json.dump({"results": {task: {"name": task}}}, written)
+"""
 
-    outcome = run_benchmark(
-        plan,
-        child_command=lambda plan, unit, results_dir: [
+
+def a_child_command(script):
+    def build(plan, unit):
+        return [
             sys.executable,
             str(script),
             "--task",
             unit,
             "--results-dir",
-            str(results_dir),
-        ],
-    )
+            str(plan.results_dir),
+        ]
 
-    assert not outcome.ok
-    assert outcome.failure.exit_code == -signal.SIGKILL
-    assert "SIGKILL" in outcome.failure.describe()
-    # What the dead child answered is still there for the next invocation, inside the run's own
-    # directory rather than anywhere the harness chose.
+    return build
+
+
+def test_a_child_killed_part_way_through_leaves_a_cache_the_next_run_builds_on(tmp_path):
+    interrupted = tmp_path / "interrupted_child.py"
+    interrupted.write_text(INTERRUPTED_CHILD)
+    resuming = tmp_path / "resuming_child.py"
+    resuming.write_text(RESUMING_CHILD)
+    plan = a_plan(tmp_path, units=("leaderboard_bbh",))
+
+    first = run_benchmark(plan, child_command=a_child_command(interrupted))
+
+    assert first.failure is not None
+    assert first.failure.exit_code == -signal.SIGKILL
+    assert "SIGKILL" in first.failure.describe()
+    assert "answered one request, then died" in first.failure.log.read_text()
     cache = plan.results_dir / "responses_rank0.db"
     with sqlite3.connect(cache) as db:
         assert db.execute("SELECT value FROM kv WHERE key = 'answered-request'").fetchall() == [
             ("a response",)
         ]
-    assert "answered one request, then died" in outcome.failure.log.read_text()
+
+    # A later invocation of the same run finds that answer where the dead child left it, and
+    # finishes the unit; the cache lives in the run's own directory, nowhere else.
+    second = run_benchmark(plan, child_command=a_child_command(resuming))
+
+    assert second.failure is None
+    assert second.completed == ("leaderboard_bbh",)

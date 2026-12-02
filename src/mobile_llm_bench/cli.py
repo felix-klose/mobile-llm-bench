@@ -9,7 +9,7 @@ from collections.abc import Sequence
 
 from mobile_llm_bench import plan as planning
 from mobile_llm_bench.plan import PRECISION_FLAGS, Plan
-from mobile_llm_bench.run import build_child_command, run_benchmark
+from mobile_llm_bench.run import run_benchmark
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -95,19 +95,24 @@ def _execute(plan: Plan) -> int:
         # The response cache keeps every request answered so far; saying so is the useful part.
         print(f"\ninterrupted; {plan.results_dir} keeps what was answered", file=sys.stderr)
         return 130
-    if outcome.failure is not None:
-        print(f"error: {outcome.failure.describe()}", file=sys.stderr)
-        command = build_child_command(plan, outcome.failure.unit, plan.results_dir)
-        print(f"rerun it with: {shlex.join(command)}", file=sys.stderr)
+    failure = outcome.failure
+    if failure is not None:
+        print(f"error: {failure.describe()}", file=sys.stderr)
+        print(f"rerun it with: {shlex.join(failure.command)}", file=sys.stderr)
         return 1
-    unit_word = "unit" if len(outcome.completed) == 1 else "units"
-    print(f"evaluated {len(outcome.completed)} evaluation {unit_word} in {plan.results_dir}")
+    print(
+        f"evaluated {len(outcome.completed)} evaluation {_unit_word(len(outcome.completed))} "
+        f"in {plan.results_dir}"
+    )
     return 0
+
+
+def _unit_word(count: int) -> str:
+    return "unit" if count == 1 else "units"
 
 
 def render_plan(plan: Plan) -> str:
     model_args = ", ".join(f"{key}={plan.model_args[key]}" for key in sorted(plan.model_args))
-    unit_word = "unit" if len(plan.units) == 1 else "units"
     lines = [
         "benchmark run plan",
         f"  target model:  {plan.model}",
@@ -116,7 +121,7 @@ def render_plan(plan: Plan) -> str:
         f"  results:       {plan.results_dir}",
         f"  harness:       {plan.harness.describe()}",
         f"  model args:    {model_args}",
-        f"  evaluation {unit_word} ({len(plan.units)}):",
+        f"  evaluation {_unit_word(len(plan.units))} ({len(plan.units)}):",
     ]
     lines.extend(f"    - {unit}" for unit in plan.units)
     return "\n".join(lines)
