@@ -131,6 +131,19 @@ def test_a_units_child_command_rebuilds_that_units_files_on_its_own(monkeypatch,
     assert (plan.results_dir / "leaderboard_bbh.samples.jsonl").exists()
 
 
+@pytest.fixture(autouse=True)
+def children_of(monkeypatch):
+    """Which smaller units each unit is made of.
+
+    A unit is retried as its children when it dies, and which children a group has is the harness's
+    business: no test here may scan its task index, so each one declares the children it cares
+    about.
+    """
+    parts = {}
+    monkeypatch.setattr("mobile_llm_bench.run.unit_children", lambda unit: parts.get(unit, ()))
+    return parts
+
+
 STUB_CHILD = """\
 import json, os, sys
 
@@ -458,3 +471,93 @@ def test_a_forced_run_that_dies_leaves_the_old_record_in_place(stub_child, tmp_p
     assert record["model_args"]["dtype"] == "bfloat16"
     with pytest.raises(FingerprintMismatch):
         run_benchmark(current, child_command=stub_child.build)
+
+
+def test_a_unit_that_dies_is_retried_as_the_units_it_is_made_of(
+    stub_child, children_of, tmp_path, monkeypatch
+):
+    children_of["leaderboard_bbh"] = ("leaderboard_bbh_a", "leaderboard_bbh_b")
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_bbh")
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(plan, child_command=stub_child.build)
+
+    assert outcome.failure is None
+    # The unit itself was never scored, and the run went on after it.
+    assert not (plan.results_dir / "leaderboard_bbh.json").exists()
+    assert outcome.completed == ("leaderboard_bbh_a", "leaderboard_bbh_b", "leaderboard_gpqa")
+    assert [event[1] for event in stub_events(stub_child)] == [
+        "leaderboard_bbh",
+        "leaderboard_bbh_a",
+        "leaderboard_bbh_a",
+        "leaderboard_bbh_b",
+        "leaderboard_bbh_b",
+        "leaderboard_gpqa",
+        "leaderboard_gpqa",
+    ]
+    process_of = {event[1]: event[2] for event in stub_events(stub_child)}
+    assert len(set(process_of.values())) == len(process_of), "every unit gets a process of its own"
+
+
+def test_a_child_that_dies_in_turn_is_retried_as_its_own_children(
+    stub_child, children_of, tmp_path, monkeypatch
+):
+    children_of["leaderboard_bbh"] = ("leaderboard_bbh_a", "leaderboard_bbh_b")
+    children_of["leaderboard_bbh_a"] = ("leaderboard_bbh_a_one", "leaderboard_bbh_a_two")
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_bbh,leaderboard_bbh_a")
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(plan, child_command=stub_child.build)
+
+    assert outcome.failure is None
+    assert outcome.completed == (
+        "leaderboard_bbh_a_one",
+        "leaderboard_bbh_a_two",
+        "leaderboard_bbh_b",
+        "leaderboard_gpqa",
+    )
+    for split in ("leaderboard_bbh", "leaderboard_bbh_a"):
+        assert not (plan.results_dir / f"{split}.json").exists()
+
+
+def test_a_unit_that_fails_as_a_task_fails_the_run_and_names_itself(
+    stub_child, children_of, tmp_path, monkeypatch
+):
+    children_of["leaderboard_bbh"] = ("leaderboard_bbh_a", "leaderboard_bbh_b")
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_bbh,leaderboard_bbh_a")
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(plan, child_command=stub_child.build)
+
+    assert outcome.failure is not None
+    assert outcome.failure.unit == "leaderboard_bbh_a"
+    assert outcome.failure.exit_code == 137
+    assert "ran out of memory" in outcome.failure.log.read_text()
+    # A task has nothing smaller to retry, so the run stops rather than invent a score.
+    assert outcome.completed == ()
+    assert not (plan.results_dir / "leaderboard_bbh_b.json").exists()
+    assert not (plan.results_dir / "leaderboard_gpqa.json").exists()
+
+
+def test_a_child_that_already_finished_is_not_evaluated_again(
+    stub_child, children_of, tmp_path, monkeypatch
+):
+    children_of["leaderboard_bbh"] = ("leaderboard_bbh_a", "leaderboard_bbh_b")
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_bbh")
+    plan = a_plan(tmp_path)
+    # An earlier attempt got one child through before its sibling died.
+    plan.results_dir.mkdir(parents=True)
+    (plan.results_dir / "leaderboard_bbh_a.json").write_text('{"results": {}}', encoding="utf-8")
+
+    outcome = run_benchmark(plan, child_command=stub_child.build)
+
+    assert outcome.failure is None
+    assert outcome.skipped == ("leaderboard_bbh_a",)
+    assert outcome.completed == ("leaderboard_bbh_b", "leaderboard_gpqa")
+    assert [event[1] for event in stub_events(stub_child)] == [
+        "leaderboard_bbh",
+        "leaderboard_bbh_b",
+        "leaderboard_bbh_b",
+        "leaderboard_gpqa",
+        "leaderboard_gpqa",
+    ]

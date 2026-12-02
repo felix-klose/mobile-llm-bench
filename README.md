@@ -54,6 +54,11 @@ Without `--dry-run` the run evaluates every unit, each in a process of its own, 
 `<results-dir>/responses_rank0.db`. A finished unit leaves `<unit>.json`, `<unit>.samples.jsonl` and
 `<unit>.log`; `run.json` records what filled the directory. A unit that cannot be evaluated stops
 the run with a non-zero exit code, naming the unit, its log and the command that re-runs it by hand.
+Before it stops, the run retries the dead unit as the units it is made of, each in a process of its
+own: the harness's own group members, recursively, down to the individual tasks. So one oversized
+unit costs only that unit's work, and the dead unit's own `<unit>.json` is never written — the
+directory holds no score no process produced. A task that fails in turn stops the run, naming that
+task.
 Interrupting a run keeps the cache, so the responses already answered are not paid for twice.
 Re-running the same command resumes: a unit whose `<unit>.json` is already there is skipped, so an
 interrupted or extended run pays only for what it has not got.

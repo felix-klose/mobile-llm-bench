@@ -70,6 +70,27 @@ def resolve_units(task_manager: Any = None) -> tuple[str, ...]:
     if task_manager is None:
         task_manager = _task_manager()
     cfg = task_manager.task_index[LEADERBOARD_GROUP].cfg
+    return _members(cfg)
+
+
+def unit_children(unit: str, task_manager: Any = None) -> tuple[str, ...]:
+    """The evaluation units a group unit is made of, or nothing for a unit that is a task.
+
+    A unit that dies is retried as these, so this is what recursion down to leaf tasks follows.
+    """
+    if task_manager is None:
+        task_manager = _task_manager()
+    cfg = task_manager.task_index[unit].cfg
+    # The index also holds tasks whose yaml was never loaded; those say nothing about being a group,
+    # and a task is where splitting has to stop anyway.
+    if not isinstance(cfg, Mapping) or "group" not in cfg:
+        return ()
+    members = _members(cfg)
+    # A group whose only part is itself would be split into another process forever.
+    return () if members == (unit,) else members
+
+
+def _members(cfg: Mapping[str, Any]) -> tuple[str, ...]:
     members = cfg["task"]
     if isinstance(members, str):
         members = [members]

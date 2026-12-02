@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from mobile_llm_bench.plan import unit_children
+
 if TYPE_CHECKING:
     from mobile_llm_bench.plan import Plan
 
@@ -29,6 +31,10 @@ UNIT_MODULE = "mobile_llm_bench.unit"
 # How to launch a unit's child process. A run takes this as an argument so that orchestration can be
 # exercised without a device, and so that a test can stand in a child of its own.
 ChildCommand = Callable[["Plan", str], list[str]]
+
+# What a unit is made of when its own process dies: the units to retry it as, or nothing for a unit
+# that is already a task. A run takes this as an argument for the same reason as `ChildCommand`.
+UnitChildren = Callable[[str], tuple[str, ...]]
 
 
 # The fingerprint fields a results directory must agree with before a run may add to it, and how a
@@ -181,6 +187,7 @@ def run_benchmark(
     plan: Plan,
     *,
     child_command: ChildCommand | None = None,
+    children_of: UnitChildren | None = None,
     force: bool = False,
     report: Callable[[str], None] | None = None,
 ) -> RunOutcome:
@@ -188,9 +195,9 @@ def run_benchmark(
 
     A repeated invocation continues where the last one stopped, so an interrupted or extended run
     pays only for what it has not got. `force` ignores what the directory already holds and
-    evaluates every planned unit again.
+    evaluates every planned unit again. A unit whose process dies is retried as the units it is
+    made of, so one oversized unit costs its own work rather than the rest of the run.
     """
-    child_command = child_command or build_child_command
     results_dir = plan.results_dir
     results_dir.mkdir(parents=True, exist_ok=True)
     # A directory this run owns says so before any inference, so even an interrupted one is
@@ -201,37 +208,99 @@ def run_benchmark(
     if not claim_later:
         write_fingerprint(plan, results_dir)
 
-    environment = child_environment()
-    completed: list[str] = []
-    skipped: list[str] = []
+    evaluator = _Evaluator(
+        plan,
+        child_command=child_command or build_child_command,
+        children_of=children_of or unit_children,
+        force=force,
+        report=report,
+        environment=child_environment(),
+    )
+    failure = None
     for position, unit in enumerate(plan.units, start=1):
-        files = unit_files(results_dir, unit)
-        if not force and is_finished(files):
-            skipped.append(unit)
-            if report is not None:
-                report(f"[{position}/{len(plan.units)}] {unit} (already evaluated, skipped)")
-            continue
-        if report is not None:
-            report(f"[{position}/{len(plan.units)}] {unit}")
-        command = child_command(plan, unit)
-        with files.log.open("w", encoding="utf-8") as log:
+        evaluator.progress = f"[{position}/{len(plan.units)}] "
+        failure = evaluator.evaluate(unit)
+        if failure is not None:
+            break
+    if failure is None and claim_later:
+        write_fingerprint(plan, results_dir)
+    return RunOutcome(
+        completed=tuple(evaluator.completed),
+        failure=failure,
+        skipped=tuple(evaluator.skipped),
+    )
+
+
+class _Evaluator:
+    """What a run does to one unit: evaluate it, or retry it as its children when its process dies.
+
+    Both outcomes accumulate the same way, so a retried unit's children count as what the run got
+    through, and a child that was evaluated by an earlier attempt is not paid for twice.
+    """
+
+    def __init__(
+        self,
+        plan: Plan,
+        *,
+        child_command: ChildCommand,
+        children_of: UnitChildren,
+        force: bool,
+        report: Callable[[str], None] | None,
+        environment: Mapping[str, str],
+    ) -> None:
+        self.plan = plan
+        self.child_command = child_command
+        self.children_of = children_of
+        self.force = force
+        self.report = report
+        self.environment = environment
+        # The line prefix of the unit of the plan this is part of, so a retry says where it belongs.
+        self.progress = ""
+        self.completed: list[str] = []
+        self.skipped: list[str] = []
+
+    def evaluate(self, unit: str, depth: int = 0) -> UnitFailure | None:
+        files = unit_files(self.plan.results_dir, unit)
+        if not self.force and is_finished(files):
+            self.skipped.append(unit)
+            self._say(depth, f"{unit} (already evaluated, skipped)")
+            return None
+        self._say(depth, unit)
+        command = self.child_command(self.plan, unit)
+        exit_code = self._spawn(command, files.log)
+        if exit_code == 0 and is_finished(files):
+            self.completed.append(unit)
+            return None
+        children = self.children_of(unit)
+        if not children:
+            return UnitFailure(
+                unit=unit, log=files.log, exit_code=exit_code or None, command=command
+            )
+        # The unit is a group: its children are smaller, and the cache keeps whatever the dead
+        # process answered, so retrying them costs only what it did not get through.
+        self._say(depth, f"{unit} did not finish; retrying it as {_units(len(children))}")
+        for child in children:
+            failure = self.evaluate(child, depth + 1)
+            if failure is not None:
+                return failure
+        return None
+
+    def _spawn(self, command: list[str], log: Path) -> int:
+        with log.open("w", encoding="utf-8") as output:
             # One unit at a time, each in a process that has exited before the next one starts:
             # bitsandbytes VRAM does not come back reliably within one process.
             child = subprocess.run(
                 command,
-                stdout=log,
+                stdout=output,
                 stderr=subprocess.STDOUT,
-                env=environment,
+                env=dict(self.environment),
                 check=False,
             )
-        if child.returncode != 0:
-            return _halted(completed, skipped, unit, files.log, child.returncode, command)
-        if not is_finished(files):
-            return _halted(completed, skipped, unit, files.log, None, command)
-        completed.append(unit)
-    if claim_later:
-        write_fingerprint(plan, results_dir)
-    return RunOutcome(completed=tuple(completed), failure=None, skipped=tuple(skipped))
+        return child.returncode
+
+    def _say(self, depth: int, line: str) -> None:
+        if self.report is not None:
+            self.report(f"{self.progress}{'  ' * depth}{line}")
 
 
 def build_child_command(plan: Plan, unit: str) -> list[str]:
@@ -261,18 +330,6 @@ def child_environment() -> dict[str, str]:
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = package_root if not existing else os.pathsep.join([package_root, existing])
     return env
-
-
-def _halted(
-    completed: list[str],
-    skipped: list[str],
-    unit: str,
-    log: Path,
-    exit_code: int | None,
-    command: list[str],
-) -> RunOutcome:
-    failure = UnitFailure(unit=unit, log=log, exit_code=exit_code, command=command)
-    return RunOutcome(completed=tuple(completed), failure=failure, skipped=tuple(skipped))
 
 
 def cache_prefix(results_dir: Path) -> Path:
@@ -341,6 +398,11 @@ def write_unit_results(results: Mapping[str, Any], results_dir: Path, unit: str)
     )
     _replace_with_json(files.results, scores)
     return files
+
+
+def _units(count: int) -> str:
+    """How a number of units reads in a report line."""
+    return f"{count} evaluation {'unit' if count == 1 else 'units'}"
 
 
 def _signal_name(number: int) -> str:

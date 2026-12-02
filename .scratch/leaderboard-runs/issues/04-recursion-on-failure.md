@@ -11,8 +11,8 @@ score that no process actually produced.
 
 **Status:** ready-for-agent
 
-- [ ] A unit whose child exits abnormally is retried as its children, in separate processes, without operator intervention.
-- [ ] Recursion continues down to leaf tasks when a child also fails.
-- [ ] No results file is written for a unit that failed; a partially evaluated unit does not masquerade as complete.
-- [ ] A unit that fails at leaf granularity fails the run with a non-zero exit code and names the leaf.
-- [ ] A leaf that already completed in an earlier attempt is not re-evaluated on a later retry.
+- [x] A unit whose child exits abnormally is retried as its children, in separate processes, without operator intervention.
+- [x] Recursion continues down to leaf tasks when a child also fails.
+- [x] No results file is written for a unit that failed; a partially evaluated unit does not masquerade as complete.
+- [x] A unit that fails at leaf granularity fails the run with a non-zero exit code and names the leaf.
+- [x] A leaf that already completed in an earlier attempt is not re-evaluated on a later retry.

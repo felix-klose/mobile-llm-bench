@@ -109,8 +109,11 @@ def test_a_run_without_dry_run_evaluates_the_planned_units(tmp_path, capsys, mon
     assert str(tmp_path / "Qwen/Qwen2.5-0.5B/4bit") in out
 
 
-def test_a_unit_that_cannot_be_evaluated_fails_the_run_and_names_itself(tmp_path, capsys):
-    """A real child, which cannot load this model: the run reports it rather than a score."""
+def test_a_unit_that_cannot_be_evaluated_fails_the_run_and_names_the_task_it_got_down_to(
+    tmp_path, capsys
+):
+    """A real child, which cannot load this model: the unit is retried as its parts, all of which
+    fail in turn, and the run reports the task recursion reached rather than a score."""
     exit_code = main(
         [
             "run",
@@ -127,11 +130,12 @@ def test_a_unit_that_cannot_be_evaluated_fails_the_run_and_names_itself(tmp_path
     err = capsys.readouterr().err
 
     assert exit_code != 0
-    assert "leaderboard_bbh" in err
-    [log] = list((tmp_path / "results").rglob("leaderboard_bbh.log"))
+    assert "leaderboard_bbh_boolean_expressions" in err
+    [log] = list((tmp_path / "results").rglob("leaderboard_bbh_boolean_expressions.log"))
     assert log.read_text(), "the child's output has to be kept somewhere"
     assert str(log) in err
     assert "mobile_llm_bench.unit" in err, "the failure has to be re-runnable by hand"
+    assert not list((tmp_path / "results").rglob("leaderboard_bbh.json"))
 
 
 def test_the_module_entry_point_plans_without_a_cuda_device():

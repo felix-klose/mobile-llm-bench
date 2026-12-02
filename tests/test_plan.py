@@ -13,6 +13,7 @@ from mobile_llm_bench.plan import (
     resolve_model_args,
     resolve_units,
     results_dir,
+    unit_children,
 )
 
 # The six units the leaderboard reports on, taken from the spec's decision table rather than from
@@ -40,6 +41,45 @@ def test_units_come_from_the_groups_config_not_a_constant():
     task_manager = types.SimpleNamespace(task_index=index)
 
     assert resolve_units(task_manager) == ("leaderboard_stub_a", "leaderboard_stub_b")
+
+
+def test_a_group_unit_names_the_smaller_units_it_is_made_of():
+    parts = unit_children("leaderboard_bbh")
+
+    assert len(parts) == 24
+    assert "leaderboard_bbh_causal_judgement" in parts
+    assert "leaderboard_bbh_web_of_lies" in parts
+
+
+def test_a_unit_that_is_a_task_has_no_smaller_units():
+    assert unit_children("leaderboard_bbh_causal_judgement") == ()
+    assert unit_children("leaderboard_ifeval") == ()
+
+
+def test_units_of_a_group_come_from_its_config_not_a_constant():
+    index = {
+        "some_group": types.SimpleNamespace(cfg={"group": "some_group", "task": ["a", "b"]}),
+        "a": types.SimpleNamespace(cfg={"task": "a"}),
+    }
+    task_manager = types.SimpleNamespace(task_index=index)
+
+    assert unit_children("some_group", task_manager) == ("a", "b")
+    assert unit_children("a", task_manager) == ()
+
+
+def test_a_group_whose_only_part_is_itself_has_no_smaller_units():
+    # The harness's index holds groups like `scrolls_contractnli`, whose task of the same name is
+    # defined elsewhere: splitting one would never reach a task, only spawn another process.
+    index = {
+        "scrolls_contractnli": types.SimpleNamespace(
+            cfg={"group": "scrolls_contractnli", "task": "scrolls_contractnli"}
+        ),
+        "not_loaded": types.SimpleNamespace(cfg=None),
+    }
+    task_manager = types.SimpleNamespace(task_index=index)
+
+    assert unit_children("scrolls_contractnli", task_manager) == ()
+    assert unit_children("not_loaded", task_manager) == ()
 
 
 def test_resolved_model_args_carry_the_precisions_legacy_flag():
