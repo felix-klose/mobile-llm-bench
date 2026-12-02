@@ -21,11 +21,17 @@ One evaluation of a **target model** at one **precision label**, executed as a s
 _Avoid_: experiment, job, test
 
 **Evaluation unit**:
-One member of a **benchmark run**'s taskgroup, evaluated by a process of its own so that a long
+One member of a **benchmark run**'s **taskgroup**, evaluated by a process of its own so that a long
 run can resume and survive a crash. A unit whose process dies is retried as the smaller
 **evaluation units** it is made of — its children, named by the harness's own group members — down
 to the individual tasks.
 _Avoid_: shard, chunk, sub-run, subtask
+
+**Taskgroup**:
+The named group of **evaluation units** a **benchmark run** covers, taken from the evaluation
+harness's own group configuration rather than written out by this project, and scored whole by the
+**aggregate step**.
+_Avoid_: task suite, benchmark suite, unit list
 
 **Aggregate step**:
 The closing phase of a **benchmark run**, in which the whole taskgroup is scored again with every

@@ -147,8 +147,10 @@ class FingerprintMismatch(RuntimeError):
         lines = [
             f"{self.results_dir} does not describe this benchmark run:",
             *(f"  {difference}" for difference in self.differences),
-            "nothing was evaluated; rerun with --force to file this configuration under the "
-            "same directory",
+            (
+                "nothing was evaluated; rerun with --force to file this configuration under the "
+                "same directory"
+            ),
         ]
         return "\n".join(lines)
 
@@ -215,33 +217,46 @@ class AggregateFiles:
 
 
 @dataclass(frozen=True)
-class UnitFailure:
-    """The unit that stopped a run, and where to read why."""
+class _ChildFailure:
+    """A child process that stopped a run, and where to read why.
 
-    unit: str
+    `exit_code` is `None` when the child exited cleanly but left no result behind, and `command` is
+    the exact command that produced the failure, so the step can be run again by hand.
+    """
+
     log: Path
-    # `None` when the child exited cleanly but left no result behind.
     exit_code: int | None
-    # The exact command that produced the failure, so the unit can be run again by hand.
     command: list[str]
 
     def describe(self) -> str:
-        return _describe_exit(self.unit, self.log, self.exit_code)
+        return _describe_exit(self.subject, self.log, self.exit_code)
+
+    @property
+    def subject(self) -> str:
+        """How the child that stopped a run names itself in the report."""
+        raise NotImplementedError
 
 
 @dataclass(frozen=True)
-class AggregateFailure:
+class UnitFailure(_ChildFailure):
+    """The unit that stopped a run, and where to read why."""
+
+    unit: str
+
+    @property
+    def subject(self) -> str:
+        return self.unit
+
+
+@dataclass(frozen=True)
+class AggregateFailure(_ChildFailure):
     """The aggregate step that stopped a run, and where to read why."""
 
     taskgroup: str
-    log: Path
-    # `None` when the child exited cleanly but left no aggregate result behind.
-    exit_code: int | None
-    # The exact command that produced the failure, so the step can be run again by hand.
-    command: list[str]
 
-    def describe(self) -> str:
-        return _describe_exit(f"the aggregate step for {self.taskgroup}", self.log, self.exit_code)
+    @property
+    def subject(self) -> str:
+        return f"the aggregate step for {self.taskgroup}"
 
 
 @dataclass(frozen=True)
@@ -334,7 +349,9 @@ def run_aggregate(
     """Score the whole taskgroup in a process of its own, from the responses the units cached.
 
     The pass replaces whatever an earlier one left, so running it again reports the same numbers
-    rather than accumulating more, and a pass that dies leaves no scores for a later one to read.
+    rather than accumulating more. The replacement is the child's own atomic write on success: a
+    pass that dies leaves the earlier one's file where it was, since the record the directory
+    carries still describes it, and a failed re-run must not take the last good scores with it.
     """
     taskgroup = plan.taskgroup
     if taskgroup is None:
@@ -346,7 +363,6 @@ def run_aggregate(
     _check_covers_taskgroup(plan, taskgroup)
     plan.results_dir.mkdir(parents=True, exist_ok=True)
     files = aggregate_files(plan.results_dir, taskgroup)
-    files.results.unlink(missing_ok=True)
     command = (aggregate_command or build_aggregate_command)(plan, taskgroup)
     if report is not None:
         report(f"aggregate step: {taskgroup}")

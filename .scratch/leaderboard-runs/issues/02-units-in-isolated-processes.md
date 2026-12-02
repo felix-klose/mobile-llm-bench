@@ -10,7 +10,7 @@ whole point of the split.
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Each unit is evaluated in a process that exits before the next unit starts.
 - [x] A single failed unit fails the run with a non-zero exit code, and the failure is attributable to the unit that caused it.
@@ -18,3 +18,12 @@ whole point of the split.
 - [x] Interrupting a run part-way through a unit leaves a response cache that a later invocation reuses for the requests already answered.
 - [x] A unit can be re-run by hand with the same model args the parent used, without reconstructing the parent's state.
 - [x] The cache lives inside the model/precision results directory, so nothing outside that directory can answer this run's requests.
+
+## Comments
+
+**Review round, answered in 3f21b29:** the review asked for the results file to be written last, so
+a unit that crashed between its two writes cannot look finished without its per-sample scores; for
+a failure to carry the command that produced it, so the CLI can print a hand re-run; for the child
+command to stop restating the results directory the plan already holds; for untested parameters and
+a duplicate `ok` accessor to go; and for the interrupted-run test to prove a second invocation reads
+what the dead child left behind.

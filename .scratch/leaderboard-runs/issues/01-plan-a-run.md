@@ -19,3 +19,11 @@ stay out of version control.
 - [ ] Every unit in the plan is loadable by the installed harness — the previously missing math and sentencepiece dependencies are resolved as part of this ticket.
 - [ ] The planned results directory for a model id containing a slash mirrors that slash as directory structure, with the precision label as the final segment.
 - [ ] Generated results directories are ignored by version control.
+
+## Comments
+
+**Review round, answered in b89f001:** the review asked for the duplicated precision-label guard to
+collapse, a harness-identity field the plan never needed to go, a subcommand branch the parser
+already rules out to be removed, `__main__` to stay importable without side effects, the whole of
+the harness's `ifeval` extra to be declared rather than the two packages it names first, and the
+taskgroup's own dependencies to be covered by a test.

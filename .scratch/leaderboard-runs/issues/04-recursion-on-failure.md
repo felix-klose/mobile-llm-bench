@@ -9,10 +9,20 @@ score that no process actually produced.
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] A unit whose child exits abnormally is retried as its children, in separate processes, without operator intervention.
 - [x] Recursion continues down to leaf tasks when a child also fails.
 - [x] No results file is written for a unit that failed; a partially evaluated unit does not masquerade as complete.
 - [x] A unit that fails at leaf granularity fails the run with a non-zero exit code and names the leaf.
 - [x] A leaf that already completed in an earlier attempt is not re-evaluated on a later retry.
+
+## Comments
+
+**Review round, answered in dc4c4bb:** the review found the case the ticket's third criterion is
+really about: a forced rerun that found an earlier attempt's `<unit>.json` left it there when its
+own child died, and the next invocation took that score for finished. A unit that fails now drops
+the scores it left — its result and per-sample files, never its log — before it is retried as its
+children. The rest is the review's tidying: the progress prefix is a parameter instead of state
+poked into the evaluator, `env` is no longer copied for `subprocess`, and the glossary names a
+unit's children.

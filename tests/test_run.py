@@ -639,17 +639,17 @@ def test_a_unit_that_fails_loses_the_result_an_earlier_attempt_left(
     plan = a_plan(tmp_path)
     plan.results_dir.mkdir(parents=True)
     # What a forced rerun finds already in the directory: scores no process of this attempt wrote.
-    for unit in ("leaderboard_bbh", "leaderboard_bbh_a"):
-        (plan.results_dir / f"{unit}.json").write_text('{"results": {}}', encoding="utf-8")
-        (plan.results_dir / f"{unit}.samples.jsonl").write_text("", encoding="utf-8")
+    for unit_name in ("leaderboard_bbh", "leaderboard_bbh_a"):
+        (plan.results_dir / f"{unit_name}.json").write_text('{"results": {}}', encoding="utf-8")
+        (plan.results_dir / f"{unit_name}.samples.jsonl").write_text("", encoding="utf-8")
 
     outcome = run_benchmark(plan, child_command=stub_child.build, force=True)
 
     assert outcome.failure is not None
     assert outcome.failure.unit == "leaderboard_bbh_a"
-    for unit in ("leaderboard_bbh", "leaderboard_bbh_a"):
-        assert not (plan.results_dir / f"{unit}.json").exists()
-        assert not (plan.results_dir / f"{unit}.samples.jsonl").exists()
+    for unit_name in ("leaderboard_bbh", "leaderboard_bbh_a"):
+        assert not (plan.results_dir / f"{unit_name}.json").exists()
+        assert not (plan.results_dir / f"{unit_name}.samples.jsonl").exists()
 
 
 AGGREGATE_STUB = """\
@@ -766,16 +766,17 @@ def test_the_aggregate_step_names_itself_when_its_child_dies(
     assert not outcome.files.results.exists()
 
 
-def test_the_aggregate_step_leaves_no_earlier_pass_behind_when_its_child_dies(
+def test_the_aggregate_step_keeps_the_earlier_pass_behind_when_its_child_dies(
     aggregate_child, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("STUB_AGGREGATE_FAIL", "1")
     plan = a_plan(tmp_path)
     earlier = write_aggregate_results(fake_aggregate_results(), plan.results_dir, plan.taskgroup)
 
-    run_aggregate(a_recorded(plan), aggregate_command=aggregate_child.build)
+    outcome = run_aggregate(a_recorded(plan), aggregate_command=aggregate_child.build)
 
-    assert not earlier.results.exists(), "a dead pass must not leave its numbers for a later one"
+    assert outcome.failure is not None
+    assert earlier.results.exists(), "a dead re-run must not take the last good scores with it"
 
 
 def test_the_aggregate_step_fails_when_its_child_leaves_no_scores(aggregate_child, tmp_path):

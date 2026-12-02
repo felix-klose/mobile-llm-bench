@@ -1,6 +1,6 @@
 # Leaderboard runs over cached evaluation units
 
-Status: agreed, not implemented
+Status: implemented
 
 ## Problem
 
@@ -33,10 +33,11 @@ request it issues was already answered by a unit. Scores come from the harness, 
 | 5 | The aggregate step constructs the model normally, so it pays the weight load but performs no inference | Faithful and simple; the load is minutes against hours. A cache-only runner is a later optimisation, not this spec. |
 | 6 | **No guard** on the aggregate step | Accepted by the maintainer: as long as every unit finishes, aggregate correctness follows. |
 | 7 | Layout: the model id's slashes become directories; the precision label is the last segment | Mirrors the hub, cannot collide the way a flattened `__` id can. |
-| 8 | Resume skips a unit only when its result file exists **and** `run.json` matches the current model id, revision, precision label and resolved model args; a mismatch refuses to write unless `--force`. The record also names the units the directory covers, which is what the aggregate step checks before scoring a taskgroup whole | The response cache carries no model identity, so this is the only loud failure available for a mixed directory. Revision lives in the fingerprint, not the path. Units are recorded but not gated, so a run may widen a directory it previously narrowed. |
+| 8 | Resume skips a unit only when its result file exists **and** `run.json` matches the current model id, revision, precision label and resolved model args; a mismatch refuses to write unless `--force`. The record also names the units the directory covers, which is what the aggregate step checks before scoring a taskgroup whole | The response cache carries no model identity, so this is the only loud failure available for a mixed directory. Revision lives in the fingerprint, not the path. Units are recorded but not gated, so a run may widen a directory it previously narrowed. A forced run rewrites the record only after every planned unit has been replaced, so an interrupted forced run is still refused by the old record the directory carries. |
 | 9 | Flat, deterministic, overwritten filenames inside the model/precision directory | Makes resume an existence check; the cache, not old JSON, is the artifact worth keeping. |
 | 10 | `--model` (hub id or local path) and `--precision {4bit,8bit}` are the only first-class flags; every other runner knob (`dtype`, `batch_size`, `device`, `trust_remote_code`, `apply_chat_template`, `gen_kwargs`, the `bnb_4bit_*` knobs) passes through `--model-args key=value,…` and is recorded in `run.json` | The plugin owns quantization defaults; a passthrough avoids duplicating its documentation. |
 | 11 | Code lives in `src/mobile_llm_bench/` with a thin CLI over importable functions | `pyproject.toml` already reserves that path. |
+| 12 | The aggregate pass replaces its results file through the child's own atomic write, only once the new pass succeeds; a pass that dies leaves the earlier one's file in place | A failed re-run must not take the last good scores with it, and the file stays valid for as long as the fingerprint describes the directory. |
 
 Granular differences between 4-bit and 8-bit configurations are deliberately absent from the layout:
 two runs differing only in `bnb_4bit_quant_type` share a directory and the fingerprint decides
@@ -85,6 +86,9 @@ from the return value with `handle_non_serializable`.
 - Unit enumeration: read the `leaderboard` group's yaml through `TaskManager.task_index` /
   `GroupConfig` rather than instantiating tasks, so `--dry-run` needs no dataset download. Leaves
   are only enumerated when recursion actually triggers.
+- A model id that would escape the results root — a `..` segment, an absolute path — is refused
+  rather than sanitised: a benchmark run only ever names hub ids or local paths that live under
+  the root.
 - Resolved `model_args` = `{"pretrained": model, "load_in_4bit": "true"}` (or `load_in_8bit`)
   merged with the `--model-args` passthrough; the runner is always `hf-bnb`.
 - Child invocation is a module entry point taking `--task` and the same model-args JSON, so a unit
@@ -94,8 +98,10 @@ from the return value with `handle_non_serializable`.
 
 ## Prerequisites
 
-- `pyproject.toml` gains the harness's `math` and `sentencepiece` extras: without `math_verify`,
-  `leaderboard_math_hard` cannot score at all, and `leaderboard_mmlu_pro` needs `sentencepiece`.
+- `pyproject.toml` gains the harness's `math`, `ifeval` and `sentencepiece` extras: without
+  `math_verify`, `leaderboard_math_hard` cannot score at all; `leaderboard_ifeval` cannot
+  post-process without its extra's `langdetect`, `immutabledict` and `nltk`; and
+  `leaderboard_mmlu_pro` needs `sentencepiece`.
 - `results/` gains a `.gitignore` entry.
 
 ## Acceptance criteria
@@ -124,4 +130,20 @@ from the return value with `handle_non_serializable`.
 ## Out of scope
 
 Publishing results to the hub; unquantized or other precisions; other taskgroups (the unit list is
-a constant for now); leaf-level splitting by default; the cache-integrity guard (decision 6).
+a constant for now); leaf-level splitting by default; the cache-integrity guard (decision 6);
+recording that a unit was completed through its children, which would save a rerun from re-paying
+the oversized unit before recursing to the children that already finished.
+
+## Comments
+
+**Full-branch review (main...HEAD), answered on this branch:** the review found that the aggregate
+pass deleted `leaderboard.json` before spawning its child, so a re-run that died destroyed the
+previous valid scores — the pass now replaces its file only through the child's atomic write on
+success (decision 12). The review conversations of tickets 01–05 were never appended to the issue
+files; they are now, under each ticket's `## Comments`, and the tickets whose criteria are all met
+are labelled `done`. The two children of a run now share one entry-point module and their failures
+share one shape, and `taskgroup` is glossed. The spec itself now describes what shipped: the
+harness's `ifeval` extra (Prerequisites), the refusal of model ids that would escape the results
+root (Implementation notes), and the window in which a forced run's record still names the old
+configuration (decision 8). Recording that a unit was completed through its children is deferred
+to Out of scope.
