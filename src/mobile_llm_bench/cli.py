@@ -64,10 +64,7 @@ def _add_run_arguments(run: argparse.ArgumentParser) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "run":
-        return _run(args)
-    parser.error(f"unknown command {args.command!r}")
-    return 2
+    return _run(args)
 
 
 def _run(args: argparse.Namespace) -> int:

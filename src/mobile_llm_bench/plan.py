@@ -21,24 +21,21 @@ PRECISION_FLAGS = {"4bit": "load_in_4bit", "8bit": "load_in_8bit"}
 # Keys the benchmark run itself decides; a `--model-args` passthrough may not restate them.
 RESERVED_MODEL_ARGS = ("pretrained", *PRECISION_FLAGS.values())
 
-HARNESS_DISTRIBUTION = "lm_eval"
+# The harness distribution, under the name it publishes itself as.
+HARNESS_NAME = "lm-eval"
 
 
 @dataclass(frozen=True)
 class HarnessIdentity:
     """The evaluation harness a plan was resolved against."""
 
-    name: str
     version: str
     commit: str | None
 
     def describe(self) -> str:
         if self.commit is None:
-            return f"{self.name} {self.version}"
-        return f"{self.name} {self.version} ({self.commit})"
-
-    def as_dict(self) -> dict[str, str | None]:
-        return {"name": self.name, "version": self.version, "commit": self.commit}
+            return f"{HARNESS_NAME} {self.version}"
+        return f"{HARNESS_NAME} {self.version} ({self.commit})"
 
 
 @dataclass(frozen=True)
@@ -56,7 +53,7 @@ class Plan:
 
 def harness_identity() -> HarnessIdentity:
     """Identify the installed harness, including the commit when it came from git."""
-    distribution = metadata.distribution(HARNESS_DISTRIBUTION)
+    distribution = metadata.distribution(HARNESS_NAME)
     commit = None
     try:
         direct_url = json.loads(distribution.read_text("direct_url.json") or "{}")
@@ -65,7 +62,7 @@ def harness_identity() -> HarnessIdentity:
     vcs_info = direct_url.get("vcs_info")
     if isinstance(vcs_info, dict):
         commit = vcs_info.get("commit_id")
-    return HarnessIdentity(name="lm-eval", version=distribution.version, commit=commit)
+    return HarnessIdentity(version=distribution.version, commit=commit)
 
 
 def resolve_units(task_manager: Any = None) -> tuple[str, ...]:
@@ -99,10 +96,7 @@ def resolve_model_args(
     model: str, precision: str, overrides: Mapping[str, str] | None = None
 ) -> dict[str, str]:
     """The model arguments the runner will receive for this target model at this precision label."""
-    if precision not in PRECISION_FLAGS:
-        raise ValueError(
-            f"precision label must be one of {sorted(PRECISION_FLAGS)}, got {precision!r}"
-        )
+    _check_precision(precision)
     overrides = dict(overrides or {})
     reserved = sorted(key for key in overrides if key in RESERVED_MODEL_ARGS)
     if reserved:
@@ -117,10 +111,7 @@ def resolve_model_args(
 
 def results_dir(results_root: str | Path, model: str, precision: str) -> Path:
     """The directory a benchmark run occupies: the model id's slashes, then the precision label."""
-    if precision not in PRECISION_FLAGS:
-        raise ValueError(
-            f"precision label must be one of {sorted(PRECISION_FLAGS)}, got {precision!r}"
-        )
+    _check_precision(precision)
     # A local model path and a hub id both name directories; drop the rooted prefix so an absolute
     # path cannot escape the results root.
     parts = [
@@ -164,6 +155,13 @@ def build_plan(
         units=units,
         harness=harness_identity(),
     )
+
+
+def _check_precision(precision: str) -> None:
+    if precision not in PRECISION_FLAGS:
+        raise ValueError(
+            f"precision label must be one of {sorted(PRECISION_FLAGS)}, got {precision!r}"
+        )
 
 
 @lru_cache(maxsize=1)

@@ -38,8 +38,8 @@ pip install -e .
 ## Benchmark runs
 
 `src/mobile_llm_bench/` orchestrates a **benchmark run**: the `leaderboard` taskgroup evaluated one
-evaluation unit at a time, each in a process of its own, over one shared response cache, followed by
-an aggregate pass that reports the harness's own scores. Plan a run before committing hours to it:
+evaluation unit at a time, each in a process of its own, over one shared response cache, followed by an
+aggregate step that reports the harness's own scores. Plan a run before committing hours to it:
 
 ```bash
 python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit --dry-run

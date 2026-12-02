@@ -30,6 +30,7 @@ dependencies = [
     "math_verify[antlr4_11_0]",
     "langdetect",
     "immutabledict",
+    "nltk>=3.9.1",
     "sentencepiece>=0.1.98",
 ]
 

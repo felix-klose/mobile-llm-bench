@@ -1,3 +1,4 @@
+import importlib
 import types
 from pathlib import Path
 
@@ -115,9 +116,18 @@ def test_harness_identity_names_the_harness_the_plan_was_resolved_against():
     identity = harness_identity()
 
     assert identity.version
-    assert identity.version in identity.describe()
     assert "lm-eval" in identity.describe()
-    assert identity.as_dict()["version"] == identity.version
+    # The harness is pinned to a git commit, so the plan can say which one it was resolved against.
+    assert identity.commit is not None
+    assert len(identity.commit) == 40
+    assert identity.commit in identity.describe()
+
+
+def test_the_taskgroups_own_dependencies_are_installed():
+    """Without these the harness cannot score leaderboard_math_hard, leaderboard_ifeval or
+    leaderboard_mmlu_pro: they live in its `math`, `ifeval` and `sentencepiece` extras."""
+    for module in ("math_verify", "sentencepiece", "langdetect", "immutabledict", "sympy"):
+        importlib.import_module(module)
 
 
 def test_a_plan_carries_everything_the_run_needs():
