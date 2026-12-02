@@ -43,6 +43,12 @@ A store of model responses keyed by the request that produced them and by nothin
 carries no identity of the **target model** or precision that filled it.
 _Avoid_: results cache, sample store
 
+**Child log**:
+The file a **benchmark run** keeps of everything one child process said while it evaluated, with a
+progress bar's redraws collapsed to where the bar ended up, so the log reads as lines rather than as
+one line rewritten thousands of times.
+_Avoid_: unit log, task log, harness log
+
 **Fingerprint**:
 The record a results directory keeps of the **target model**, its revision, the **precision label**,
 the resolved model arguments and the **evaluation units** its numbers cover, since the **response

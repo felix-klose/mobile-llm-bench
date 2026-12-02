@@ -2,6 +2,8 @@ import json
 import signal
 import sqlite3
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -257,6 +259,126 @@ def test_every_unit_leaves_a_log_of_what_its_child_said(stub_child, tmp_path):
     for unit_name in plan.units:
         log = plan.results_dir / f"{unit_name}.log"
         assert f"pretending to evaluate {unit_name}" in log.read_text()
+
+
+BAR_CHILD = """\
+import json, os, sys
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+task, results = args["--task"], args["--results-dir"]
+if task in os.environ.get("STUB_FAIL", "").split(","):
+    # A bar the process never got to close, which is what a dead unit leaves behind.
+    sys.stderr.write("\\r 50%|#####     | 1/3")
+    sys.exit(137)
+# The harness redraws its progress bar with a carriage return per refresh, then closes the line.
+for redraw in ("  0%|          | 0/3", " 33%|###       | 1/3", "100%|##########| 3/3"):
+    sys.stderr.write("\\r" + redraw)
+sys.stderr.write("\\n")
+print(f"pretending to evaluate {task}")
+with open(os.path.join(results, task + ".json"), "w", encoding="utf-8") as written:
+    json.dump({"results": {task: {"name": task}}}, written)
+"""
+
+
+@pytest.fixture
+def bar_child(tmp_path):
+    """A child that draws a progress bar the way the harness does, and can die mid-bar."""
+    script = tmp_path / "bar_child.py"
+    script.write_text(BAR_CHILD)
+    return lambda plan, unit: [
+        sys.executable,
+        str(script),
+        "--task",
+        unit,
+        "--results-dir",
+        str(plan.results_dir),
+    ]
+
+
+def test_a_progress_bar_reaches_the_log_only_where_it_ended_up(bar_child, tmp_path):
+    plan = a_plan(tmp_path)
+
+    run_benchmark(plan, child_command=bar_child)
+
+    log = (plan.results_dir / "leaderboard_bbh.log").read_text()
+    assert "\r" not in log, "a bar's redraws must not reach the log as carriage returns"
+    assert "100%|##########| 3/3" in log.splitlines(), "the bar's last redraw is a line of its own"
+    assert "33%|###" not in log, "the redraws before it are not worth a line each"
+    assert "pretending to evaluate leaderboard_bbh" in log
+
+
+def test_a_child_that_died_mid_bar_leaves_where_it_got_to(bar_child, tmp_path, monkeypatch):
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_bbh")
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(plan, child_command=bar_child)
+
+    assert outcome.failure is not None
+    # A process killed mid-bar never closed its line; what it drew last is all the log can show.
+    assert " 50%|#####     | 1/3" in outcome.failure.log.read_text().splitlines()
+
+
+WAITING_CHILD = """\
+import os, sys, time
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+sys.stderr.write("loading weights\\n")
+sys.stderr.write("\\rbar 1/9")
+sys.stderr.flush()
+# Wait until the test has read the log, so nothing here depends on timing.
+while not os.path.exists(os.environ["STUB_RELEASE"]):
+    time.sleep(0.01)
+sys.exit(137)
+"""
+
+
+def test_the_log_says_what_a_child_is_doing_while_it_is_still_running(tmp_path, monkeypatch):
+    """A log read while the unit runs has to hold what the child has said so far, not nothing."""
+    script = tmp_path / "waiting_child.py"
+    script.write_text(WAITING_CHILD)
+    release = tmp_path / "release"
+    monkeypatch.setenv("STUB_RELEASE", str(release))
+    plan = a_plan(tmp_path, units=("leaderboard_bbh",))
+    log = unit_files(plan.results_dir, "leaderboard_bbh").log
+
+    def command(plan, unit):
+        return [
+            sys.executable,
+            str(script),
+            "--task",
+            unit,
+            "--results-dir",
+            str(plan.results_dir),
+        ]
+
+    runner = threading.Thread(target=run_benchmark, args=(plan,), kwargs={"child_command": command})
+    runner.start()
+    try:
+        said = ""
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            said = log.read_text() if log.exists() else ""
+            if "bar 1/9" in said:
+                break
+            time.sleep(0.02)
+    finally:
+        release.write_text("go", encoding="utf-8")
+        runner.join(60)
+
+    assert "loading weights" in said, "a message the child already wrote has to be in the log"
+    assert "bar 1/9" in said, "so does the state of the bar it is in the middle of drawing"
+
+
+def test_watching_a_run_shows_what_a_child_says_as_it_says_it(bar_child, tmp_path):
+    plan = a_plan(tmp_path)
+    said = []
+
+    run_benchmark(plan, child_command=bar_child, echo=said.append)
+
+    stream = "".join(said)
+    assert "\r" in stream, "the console gets a bar verbatim, so a terminal can redraw it in place"
+    assert "100%|##########| 3/3" in stream
+    assert "pretending to evaluate leaderboard_bbh" in stream
 
 
 def test_a_failed_unit_fails_the_run_and_names_itself(stub_child, tmp_path, monkeypatch):
@@ -734,6 +856,16 @@ def test_the_aggregate_command_names_the_group_and_the_parents_model_args(tmp_pa
         "dtype": "bfloat16",
     }
     assert command[command.index("--results-dir") + 1] == str(plan.results_dir)
+
+
+def test_watching_the_aggregate_step_shows_what_its_child_said(aggregate_child, tmp_path):
+    said = []
+
+    run_aggregate(
+        a_recorded(a_plan(tmp_path)), aggregate_command=aggregate_child.build, echo=said.append
+    )
+
+    assert "scoring leaderboard again" in "".join(said)
 
 
 def test_the_aggregate_step_scores_the_group_in_a_process_of_its_own(aggregate_child, tmp_path):

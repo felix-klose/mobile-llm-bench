@@ -38,6 +38,8 @@ request it issues was already answered by a unit. Scores come from the harness, 
 | 10 | `--model` (hub id or local path) and `--precision {4bit,8bit}` are the only first-class flags; every other runner knob (`dtype`, `batch_size`, `device`, `trust_remote_code`, `apply_chat_template`, `gen_kwargs`, the `bnb_4bit_*` knobs) passes through `--model-args key=value,…` and is recorded in `run.json` | The plugin owns quantization defaults; a passthrough avoids duplicating its documentation. |
 | 11 | Code lives in `src/mobile_llm_bench/` with a thin CLI over importable functions | `pyproject.toml` already reserves that path. |
 | 12 | The aggregate pass replaces its results file through the child's own atomic write, only once the new pass succeeds; a pass that dies leaves the earlier one's file in place | A failed re-run must not take the last good scores with it, and the file stays valid for as long as the fingerprint describes the directory. |
+| 13 | A child's output is read by the parent and written to the child log as it arrives, with the line a progress bar occupies rewritten in place, and `-v/--verbose` echoes the same stream to stderr | The harness redraws a bar with a carriage return per refresh, so a redirected log is one line rewritten thousands of times, and a log written only when a child exits cannot be read while it runs. Watching a multi-hour unit is a viewing choice, not a logging one: the console gets the bytes verbatim (a terminal redraws the bar in place, a redirected one gets lines), while the log keeps one line per bar holding its current state. Each child also configures the harness's logging at the harness's own default level, since records below `WARNING` are otherwise dropped and there would be almost nothing to show or keep |
+| 14 | Log level stays the harness's, not the flag's: `--verbose` never changes what is written, and `LMEVAL_LOG_LEVEL` is how a run asks for more | One flag with two meanings is how a log and a console come to disagree about the same run |
 
 Granular differences between 4-bit and 8-bit configurations are deliberately absent from the layout:
 two runs differing only in `bnb_4bit_quant_type` share a directory and the fingerprint decides
@@ -50,14 +52,16 @@ python -m mobile_llm_bench run \
   --model Qwen/Qwen2.5-0.5B \
   --precision 4bit \
   [--model-args dtype=bfloat16,batch_size=auto] \
-  [--results-root results] [--tasks leaderboard_bbh] [--force] [--dry-run]
+  [--results-root results] [--tasks leaderboard_bbh] [--force] [--dry-run] [--verbose]
 
-python -m mobile_llm_bench aggregate --model Qwen/Qwen2.5-0.5B --precision 4bit
+python -m mobile_llm_bench aggregate --model Qwen/Qwen2.5-0.5B --precision 4bit [--verbose]
 ```
 
 `run` plans, executes missing units, then performs the aggregate step. `aggregate` performs only
 the closing phase; `--dry-run` prints the plan and the resolved `model_args` without loading
-weights. Both exit non-zero on a failed unit.
+weights. Both exit non-zero on a failed unit. `-v/--verbose` shows each child process's output on
+the console while it is written to that child's log; without it the console carries only the run's
+own report lines.
 
 ## Layout
 
@@ -70,13 +74,14 @@ results/
             ├── responses_rank0.db              the response cache (harness-named)
             ├── leaderboard_bbh.json            EvalResults for one unit
             ├── leaderboard_bbh.samples.jsonl   per-sample scores for that unit
-            ├── leaderboard_bbh.log             child stdout/stderr
+            ├── leaderboard_bbh.log             child log: its stdout/stderr, one line per progress bar
             ├── leaderboard_mmlu_pro.json
             ├── …
             └── leaderboard.json                aggregate: full EvalResults, `results` + `groups`
 ```
 
-Written by us, not by `EvaluationTracker`: the tracker stamps `results_<iso>.json` and
+Each `*.log` is the **child log** of a child process. The scores are written by us, not by
+`EvaluationTracker`: the tracker stamps `results_<iso>.json` and
 `samples_<task>_<iso>.jsonl` unconditionally, which is incompatible with deterministic names.
 `simple_evaluate` already returns the samples dict inside `EvalResults`, so both files are dumped
 from the return value with `handle_non_serializable`.

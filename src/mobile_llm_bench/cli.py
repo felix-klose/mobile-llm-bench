@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from mobile_llm_bench import plan as planning
 from mobile_llm_bench.plan import PRECISION_FLAGS, Plan
 from mobile_llm_bench.run import (
+    Echo,
     Failure,
     FingerprintMismatch,
     IncompleteTaskgroup,
@@ -29,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
         "run", help="plan a benchmark run and, unless --dry-run, execute it"
     )
     _add_plan_arguments(run)
+    _add_verbose_argument(run)
     _add_run_arguments(run)
 
     aggregate = subcommands.add_parser(
@@ -36,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="score a benchmark run's whole taskgroup again from its response cache",
     )
     _add_plan_arguments(aggregate)
+    _add_verbose_argument(aggregate)
     # The aggregate step covers the whole taskgroup, so there is nothing to narrow it to.
     aggregate.set_defaults(tasks=None)
     return parser
@@ -64,6 +67,15 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
         default="results",
         metavar="DIR",
         help="directory the benchmark run's results directory is created under",
+    )
+
+
+def _add_verbose_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="show each child's output on the console while it is written to its log",
     )
 
 
@@ -104,17 +116,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    echo = _echo if args.verbose else None
     if args.command == "aggregate":
-        return _aggregate(plan)
+        return _aggregate(plan, echo=echo)
     if args.dry_run:
         print(render_plan(plan))
         return 0
-    return _execute(plan, force=args.force)
+    return _execute(plan, force=args.force, echo=echo)
 
 
-def _aggregate(plan: Plan) -> int:
+def _aggregate(plan: Plan, *, echo: Echo | None = None) -> int:
+    _announce_watching(echo)
     try:
-        outcome = run_aggregate(plan, report=_report)
+        outcome = run_aggregate(plan, report=_report, echo=echo)
     except (FingerprintMismatch, IncompleteTaskgroup) as refusal:
         # The directory is not one this step can report on; nothing has been scored.
         print(f"error: {refusal.describe()}", file=sys.stderr)
@@ -127,9 +141,10 @@ def _aggregate(plan: Plan) -> int:
     return 0
 
 
-def _execute(plan: Plan, *, force: bool) -> int:
+def _execute(plan: Plan, *, force: bool, echo: Echo | None = None) -> int:
+    _announce_watching(echo)
     try:
-        outcome = run_benchmark(plan, force=force, report=_report)
+        outcome = run_benchmark(plan, force=force, report=_report, echo=echo)
     except FingerprintMismatch as refusal:
         # Nothing has been evaluated: the directory belongs to a different configuration.
         print(f"error: {refusal.describe()}", file=sys.stderr)
@@ -158,6 +173,23 @@ def _execute(plan: Plan, *, force: bool) -> int:
 
 def _report(line: str) -> None:
     print(line, flush=True)
+
+
+def _announce_watching(echo: Echo | None) -> None:
+    """Say where a watched run's output goes: nothing else is said until a child speaks."""
+    if echo is not None:
+        print("verbose: echoing what each child says, on stderr", flush=True)
+
+
+def _echo(said: str) -> None:
+    """What a child said, on the console as it arrives.
+
+    A progress bar redraws itself with a carriage return, which a terminal renders in place and a
+    redirected console would collect as one unreadable line, so only a terminal gets it verbatim.
+    """
+    console = sys.stderr
+    console.write(said if console.isatty() else said.replace("\r", "\n"))
+    console.flush()
 
 
 def _interrupted(plan: Plan) -> int:

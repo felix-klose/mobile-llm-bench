@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -41,6 +42,17 @@ UnitChildren = Callable[[str], tuple[str, ...]]
 
 # How to launch the aggregate step's child, for the same reason as `ChildCommand`.
 AggregateCommand = Callable[["Plan", str], list[str]]
+
+# What to do with what a child said, on the console's side: the same stream the log collapses, raw
+# and as it arrives. A run takes this as an argument for the same reason as `ChildCommand`.
+Echo = Callable[[str], None]
+
+# The separators a child's output arrives cut into: newlines end lines, and carriage returns redraw
+# the progress bar the harness keeps on stderr.
+_SEPARATOR = re.compile(r"([\r\n])")
+
+# How much of a child's output is taken at a time; small enough to echo promptly.
+_READ_SIZE = 1 << 16
 
 
 # The fingerprint fields a results directory must agree with before a run may add to it, and how a
@@ -291,13 +303,15 @@ def run_benchmark(
     aggregate_command: AggregateCommand | None = None,
     force: bool = False,
     report: Callable[[str], None] | None = None,
+    echo: Echo | None = None,
 ) -> RunOutcome:
     """Evaluate the units of a run a process each, then score the taskgroup as a whole.
 
     A repeated invocation continues where the last one stopped, so an interrupted or extended run
     pays only for what it has not got. `force` ignores what the directory already holds and
     evaluates every planned unit again. A unit whose process dies is retried as the units it is
-    made of, so one oversized unit costs its own work rather than the rest of the run.
+    made of, so one oversized unit costs its own work rather than the rest of the run. `echo`, when
+    given, receives what each child said as it said it, while the log keeps the collapsed form.
     """
     results_dir = plan.results_dir
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -315,6 +329,7 @@ def run_benchmark(
         children_of=children_of or unit_children,
         force=force,
         report=report,
+        echo=echo,
         environment=child_environment(),
     )
     failure: Failure | None = None
@@ -330,7 +345,9 @@ def run_benchmark(
     # and no generation.
     aggregate = None
     if failure is None and plan.taskgroup is not None:
-        aggregate = run_aggregate(plan, aggregate_command=aggregate_command, report=report)
+        aggregate = run_aggregate(
+            plan, aggregate_command=aggregate_command, report=report, echo=echo
+        )
         failure = aggregate.failure
     return RunOutcome(
         completed=tuple(evaluator.completed),
@@ -345,6 +362,7 @@ def run_aggregate(
     *,
     aggregate_command: AggregateCommand | None = None,
     report: Callable[[str], None] | None = None,
+    echo: Echo | None = None,
 ) -> AggregateOutcome:
     """Score the whole taskgroup in a process of its own, from the responses the units cached.
 
@@ -366,7 +384,7 @@ def run_aggregate(
     command = (aggregate_command or build_aggregate_command)(plan, taskgroup)
     if report is not None:
         report(f"aggregate step: {taskgroup}")
-    exit_code = _spawn(command, files.log, child_environment())
+    exit_code = _spawn(command, files.log, child_environment(), echo)
     if exit_code == 0 and files.results.exists():
         return AggregateOutcome(files=files, failure=None)
     return AggregateOutcome(
@@ -405,6 +423,7 @@ class _Evaluator:
         children_of: UnitChildren,
         force: bool,
         report: Callable[[str], None] | None,
+        echo: Echo | None,
         environment: Mapping[str, str],
     ) -> None:
         self.plan = plan
@@ -412,6 +431,7 @@ class _Evaluator:
         self.children_of = children_of
         self.force = force
         self.report = report
+        self.echo = echo
         self.environment = environment
         self.completed: list[str] = []
         self.skipped: list[str] = []
@@ -427,7 +447,7 @@ class _Evaluator:
         command = self.child_command(self.plan, unit)
         # One unit at a time, each in a process that has exited before the next one starts:
         # bitsandbytes VRAM does not come back reliably within one process.
-        exit_code = _spawn(command, files.log, self.environment)
+        exit_code = _spawn(command, files.log, self.environment, self.echo)
         if exit_code == 0 and is_finished(files):
             self.completed.append(unit)
             return None
@@ -455,17 +475,103 @@ class _Evaluator:
             self.report(f"{progress}{'  ' * depth}{line}")
 
 
-def _spawn(command: list[str], log: Path, environment: Mapping[str, str]) -> int:
-    """Run one child to completion, keeping everything it said in `log`."""
-    with log.open("w", encoding="utf-8") as output:
-        child = subprocess.run(
-            command,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            env=dict(environment),
-            check=False,
-        )
+def _spawn(
+    command: list[str], log: Path, environment: Mapping[str, str], echo: Echo | None = None
+) -> int:
+    """Run one child to completion, keeping everything it said in `log`.
+
+    The child's output is read here rather than redirected into the file, so that the same stream
+    can feed the log and, when someone asked to watch, the console.
+    """
+    kept = _ChildLog(log)
+    child = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=dict(environment),
+        # Unbuffered, so `read` hands over what has arrived instead of waiting for a full buffer.
+        bufsize=0,
+    )
+    try:
+        assert child.stdout is not None
+        for chunk in iter(lambda: child.stdout.read(_READ_SIZE), b""):
+            said = chunk.decode("utf-8", "replace")
+            kept.feed(said)
+            if echo is not None:
+                echo(said)
+    except BaseException:
+        # Ctrl-C reaches the child through the terminal too; killing it here means the parent never
+        # waits on a child that carried on. The cache keeps whatever it had already answered.
+        child.kill()
+        raise
+    finally:
+        child.wait()
+        assert child.stdout is not None
+        child.stdout.close()
+        kept.close()
     return child.returncode
+
+
+class _ChildLog:
+    """One child's output as a log a person can read.
+
+    The harness draws its progress bars on stderr with a carriage return per refresh, so a
+    redirected stream is a single line carrying thousands of redraws of the same bar. A run of them
+    is kept as its last one: where a bar ended up, not every step it took to get there. The log is
+    written as it arrives, so a run that is being watched can be read while it happens.
+    """
+
+    def __init__(self, path: Path) -> None:
+        # Binary, so that rewriting a line can seek and truncate by exact byte offset.
+        self._stream = path.open("wb")
+        # The redraw a carriage return closed, and the text written since: whichever of the two is
+        # nearer the end of the line is what the line became.
+        self._bar: str | None = None
+        self._text = ""
+        # Where the line a bar keeps rewriting starts, and `None` once that line is a real one.
+        self._mark: int | None = None
+
+    def feed(self, said: str) -> None:
+        for piece in _SEPARATOR.split(said):
+            if piece == "\r":
+                # A redraw supersedes the one before it, so only the newest is worth keeping.
+                self._bar, self._text = self._text, ""
+                if self._bar:
+                    self._show()
+            elif piece == "\n":
+                self._write_line()
+            elif piece:
+                self._text += piece
+                if self._bar is not None:
+                    self._show()
+
+    def close(self) -> None:
+        # A child that died mid-bar never closed its line, and that last redraw is what the log has
+        # to show for the progress it made.
+        if self._bar is not None or self._text:
+            self._write_line()
+        self._stream.close()
+
+    def _show(self) -> None:
+        """Keep the line the log ends with current, so a run being watched can be read."""
+        self._replace(self._text or self._bar or "")
+
+    def _write_line(self) -> None:
+        line = self._text or self._bar or ""
+        self._bar, self._text = None, ""
+        self._replace(line)
+        self._mark = None
+
+    def _replace(self, line: str) -> None:
+        """Write `line` over the bar line the log is ending with, or after everything it holds."""
+        if self._mark is not None:
+            self._stream.seek(self._mark)
+        else:
+            self._mark = self._stream.tell()
+        self._stream.write(f"{line}\n".encode())
+        # A shorter redraw must not leave the tail of the longer one behind.
+        self._stream.truncate()
+        self._stream.flush()
 
 
 def build_child_command(plan: Plan, unit: str) -> list[str]:

@@ -52,8 +52,14 @@ from the installed harness's own `leaderboard` group, so it cannot drift from wh
 Without `--dry-run` the run evaluates every unit, each in a process of its own, one
 `simple_evaluate(tasks=[unit])` call per process, all sharing the response cache in
 `<results-dir>/responses_rank0.db`. A finished unit leaves `<unit>.json`, `<unit>.samples.jsonl` and
-`<unit>.log`; `run.json` records what filled the directory. A unit that cannot be evaluated stops
-the run with a non-zero exit code, naming the unit, its log and the command that re-runs it by hand.
+`<unit>.log`, its **child log**: everything that unit's process said, with the harness's progress
+bars collapsed to where each bar ended up, so the file reads as lines instead of as one line its
+process rewrote thousands of times. The log is written as the child talks, so it can be tailed while
+the unit runs, and it ends with the bar currently in progress. Each child configures the harness's
+own logging at the harness's default level, the way `lm-eval`'s own entry point does: unconfigured,
+every record below `WARNING` is dropped and a log would hold little but progress bars. `run.json` records what filled the directory. A unit that cannot
+be evaluated stops the run with a non-zero exit code, naming the unit, its log and the command that
+re-runs it by hand.
 Before it stops, the run retries the dead unit as the units it is made of, each in a process of its
 own: the harness's own group members, recursively, down to the individual tasks. So one oversized
 unit costs only that unit's work, and the dead unit's own `<unit>.json` is never written — a failed
@@ -62,6 +68,18 @@ produced. A task that fails in turn stops the run, naming that task.
 Interrupting a run keeps the cache, so the responses already answered are not paid for twice.
 Re-running the same command resumes: a unit whose `<unit>.json` is already there is skipped, so an
 interrupted or extended run pays only for what it has not got.
+
+`-v/--verbose` shows each child's output on the console while it is written to that child's log, on
+both `run` and `aggregate`:
+
+```bash
+python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit --verbose
+```
+
+Progress bars redraw in place on a terminal; where the console cannot redraw — a pipe, a file — they
+arrive as one line per refresh instead of as carriage returns. The flag changes what is shown, not
+what is written: asking the harness itself for more detail is `LMEVAL_LOG_LEVEL=DEBUG`, which each
+child inherits.
 
 The response cache carries no identity of the model that filled it, so `run.json` is compared before
 any inference: a directory that recorded a different model, revision, precision label or set of

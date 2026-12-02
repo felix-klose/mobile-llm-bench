@@ -1,4 +1,5 @@
 import json
+import logging
 
 import pytest
 from fakes import fake_results
@@ -19,6 +20,29 @@ def harness(monkeypatch):
 
     monkeypatch.setattr("lm_eval.simple_evaluate", simple_evaluate)
     return calls
+
+
+def test_a_child_lets_the_harness_say_what_it_is_doing(monkeypatch, tmp_path, capsys):
+    """Unconfigured, every harness record below WARNING is dropped, and a child log would hold
+    little more than progress bars."""
+    import lm_eval.utils as harness_utils
+
+    said = []
+
+    def simple_evaluate(**kwargs):
+        said.append(logging.getLogger("lm_eval.evaluator").info("Loading model weights"))
+        return fake_results(*kwargs["tasks"])
+
+    monkeypatch.setattr("lm_eval.simple_evaluate", simple_evaluate)
+    # The harness configures its logging once per process, and a test process outlives a test.
+    monkeypatch.setattr(harness_utils, "_LOGGING_CONFIGURED", False)
+    logger = logging.getLogger("lm_eval")
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(logger, "propagate", True)
+
+    evaluate_unit(task="leaderboard_bbh", model_args=MODEL_ARGS, results_dir=tmp_path)
+
+    assert "Loading model weights" in capsys.readouterr().err
 
 
 def test_a_unit_is_one_evaluation_call_on_the_planned_runner(harness, tmp_path):
