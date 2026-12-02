@@ -195,6 +195,26 @@ def test_a_plan_can_narrow_the_run_to_named_units_in_the_groups_order():
     assert plan.units == ("leaderboard_bbh", "leaderboard_ifeval")
 
 
+def test_a_plan_of_the_whole_taskgroup_has_an_aggregate_step():
+    plan = build_plan("Qwen/Qwen2.5-0.5B", "4bit", results_root="results")
+
+    assert plan.group == LEADERBOARD_GROUP
+
+
+def test_a_plan_narrowed_to_some_units_has_no_aggregate_step():
+    # The group was never evaluated as a whole, so scoring it again would generate responses no
+    # unit of this run answered.
+    plan = build_plan("Qwen/Qwen2.5-0.5B", "4bit", tasks=("leaderboard_bbh",))
+
+    assert plan.group is None
+
+
+def test_a_plan_naming_every_unit_still_covers_the_whole_taskgroup():
+    plan = build_plan("Qwen/Qwen2.5-0.5B", "4bit", tasks=LEADERBOARD_UNITS)
+
+    assert plan.group == LEADERBOARD_GROUP
+
+
 def test_a_plan_rejects_a_unit_the_group_does_not_declare():
     with pytest.raises(ValueError, match="leaderboard_bbh_causal_judgement"):
         build_plan(

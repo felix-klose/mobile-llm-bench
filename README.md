@@ -69,6 +69,21 @@ model arguments is refused, naming the field that differs. `--force` accepts the
 evaluates every planned unit again; the new `run.json` is written once every unit has been replaced,
 so a forced run that dies half way is still refused by the next invocation.
 
+Once every unit has finished, the run closes with the aggregate step: one process that evaluates the
+whole `leaderboard` group again, over the same response cache. Every request it issues was already
+answered by a unit, so it costs a weight load and no generation. It writes `leaderboard.json`, which
+carries the harness's own `results` — the per-task scores — beside its `groups`: the weighted means
+and pooled standard errors it pools across the group's members. The file is replaced on every pass,
+never appended to, so running the step again reports the same numbers. It can also be run on its own
+against a directory a run already filled:
+
+```bash
+python -m mobile_llm_bench aggregate --model Qwen/Qwen2.5-0.5B --precision 4bit
+```
+
+A run narrowed with `--tasks` has no aggregate step: its directory holds some of the taskgroup's
+units, so scoring the group as a whole would generate the responses of the ones it left out.
+
 ```bash
 python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit
 ```

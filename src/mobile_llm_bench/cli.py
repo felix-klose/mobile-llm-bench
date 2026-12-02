@@ -1,4 +1,4 @@
-"""Command line entry point: thin wrappers over the importable plan functions."""
+"""Command line entry point: thin wrappers over the importable plan and run functions."""
 
 from __future__ import annotations
 
@@ -9,7 +9,13 @@ from collections.abc import Sequence
 
 from mobile_llm_bench import plan as planning
 from mobile_llm_bench.plan import PRECISION_FLAGS, Plan
-from mobile_llm_bench.run import FingerprintMismatch, run_benchmark
+from mobile_llm_bench.run import (
+    AggregateFailure,
+    FingerprintMismatch,
+    UnitFailure,
+    run_aggregate,
+    run_benchmark,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -22,34 +28,44 @@ def build_parser() -> argparse.ArgumentParser:
     run = subcommands.add_parser(
         "run", help="plan a benchmark run and, unless --dry-run, execute it"
     )
+    _add_plan_arguments(run)
     _add_run_arguments(run)
+
+    aggregate = subcommands.add_parser(
+        "aggregate",
+        help="score a benchmark run's whole taskgroup again from its response cache",
+    )
+    _add_plan_arguments(aggregate)
     return parser
 
 
-def _add_run_arguments(run: argparse.ArgumentParser) -> None:
-    run.add_argument(
+def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
         "--model",
         required=True,
         help="target model: a hub id such as Qwen/Qwen2.5-0.5B, or a local path",
     )
-    run.add_argument(
+    parser.add_argument(
         "--precision",
         required=True,
         choices=sorted(PRECISION_FLAGS),
         help="precision label this run is filed under",
     )
-    run.add_argument(
+    parser.add_argument(
         "--model-args",
         default=None,
         metavar="KEY=VALUE,...",
         help="runner arguments passed through as-is and recorded in the run's fingerprint",
     )
-    run.add_argument(
+    parser.add_argument(
         "--results-root",
         default="results",
         metavar="DIR",
         help="directory the benchmark run's results directory is created under",
     )
+
+
+def _add_run_arguments(run: argparse.ArgumentParser) -> None:
     run.add_argument(
         "--tasks",
         nargs="+",
@@ -74,18 +90,24 @@ def _add_run_arguments(run: argparse.ArgumentParser) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "aggregate":
+        return _aggregate(args)
     return _run(args)
+
+
+def _planned(args: argparse.Namespace) -> Plan:
+    return planning.build_plan(
+        args.model,
+        args.precision,
+        results_root=args.results_root,
+        model_args=planning.parse_model_args(args.model_args),
+        tasks=getattr(args, "tasks", None),
+    )
 
 
 def _run(args: argparse.Namespace) -> int:
     try:
-        plan = planning.build_plan(
-            args.model,
-            args.precision,
-            results_root=args.results_root,
-            model_args=planning.parse_model_args(args.model_args),
-            tasks=args.tasks,
-        )
+        plan = _planned(args)
     except (KeyError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -94,6 +116,27 @@ def _run(args: argparse.Namespace) -> int:
         print(render_plan(plan))
         return 0
     return _execute(plan, force=args.force)
+
+
+def _aggregate(args: argparse.Namespace) -> int:
+    try:
+        plan = _planned(args)
+    except (KeyError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        outcome = run_aggregate(plan, report=lambda line: print(line, flush=True))
+    except FingerprintMismatch as refusal:
+        print(f"error: {refusal.describe()}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(f"\ninterrupted; {plan.results_dir} keeps what was answered", file=sys.stderr)
+        return 130
+    if outcome.failure is not None:
+        return _report_failure(outcome.failure)
+    print(f"group scores in {outcome.files.results}")
+    return 0
 
 
 def _execute(plan: Plan, *, force: bool) -> int:
@@ -109,9 +152,7 @@ def _execute(plan: Plan, *, force: bool) -> int:
         return 130
     failure = outcome.failure
     if failure is not None:
-        print(f"error: {failure.describe()}", file=sys.stderr)
-        print(f"rerun it with: {shlex.join(failure.command)}", file=sys.stderr)
-        return 1
+        return _report_failure(failure)
     evaluated, skipped = len(outcome.completed), len(outcome.skipped)
     if evaluated:
         print(f"evaluated {evaluated} evaluation {_unit_word(evaluated)} in {plan.results_dir}")
@@ -124,7 +165,15 @@ def _execute(plan: Plan, *, force: bool) -> int:
         )
     else:
         print(f"nothing to evaluate in {plan.results_dir}")
+    if outcome.aggregate is not None:
+        print(f"group scores in {outcome.aggregate.files.results}")
     return 0
+
+
+def _report_failure(failure: UnitFailure | AggregateFailure) -> int:
+    print(f"error: {failure.describe()}", file=sys.stderr)
+    print(f"rerun it with: {shlex.join(failure.command)}", file=sys.stderr)
+    return 1
 
 
 def _unit_word(count: int) -> str:
@@ -141,7 +190,14 @@ def render_plan(plan: Plan) -> str:
         f"  results:       {plan.results_dir}",
         f"  harness:       {plan.harness.describe()}",
         f"  model args:    {model_args}",
+        f"  aggregate:     {_aggregate_line(plan)}",
         f"  evaluation {_unit_word(len(plan.units))} ({len(plan.units)}):",
     ]
     lines.extend(f"    - {unit}" for unit in plan.units)
     return "\n".join(lines)
+
+
+def _aggregate_line(plan: Plan) -> str:
+    if plan.group is None:
+        return "none (--tasks narrowed this run to some of the taskgroup's units)"
+    return f"{plan.group} (the whole taskgroup, scored again from the response cache)"

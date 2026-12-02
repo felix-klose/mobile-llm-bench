@@ -12,8 +12,8 @@ single unsplit leaderboard run would have.
 
 **Status:** ready-for-agent
 
-- [ ] The aggregate results file contains both per-task and group entries for the whole leaderboard taskgroup.
-- [ ] Group scores are the harness's own aggregation, including weighted means and pooled standard errors, not values computed by this project.
-- [ ] The aggregate step can be invoked on its own against an existing results directory, and also runs as the final phase of a normal run.
-- [ ] The aggregate results file is distinguishable from per-unit results files and is replaced, not appended to, when re-run.
-- [ ] A run whose units are all complete reaches the aggregate step without evaluating anything twice.
+- [x] The aggregate results file contains both per-task and group entries for the whole leaderboard taskgroup.
+- [x] Group scores are the harness's own aggregation, including weighted means and pooled standard errors, not values computed by this project.
+- [x] The aggregate step can be invoked on its own against an existing results directory, and also runs as the final phase of a normal run.
+- [x] The aggregate results file is distinguishable from per-unit results files and is replaced, not appended to, when re-run.
+- [x] A run whose units are all complete reaches the aggregate step without evaluating anything twice.

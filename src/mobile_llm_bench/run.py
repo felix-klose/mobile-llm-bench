@@ -28,6 +28,9 @@ FINGERPRINT_NAME = "run.json"
 # The module that evaluates exactly one unit, and the process a run spawns for each of them.
 UNIT_MODULE = "mobile_llm_bench.unit"
 
+# The module that scores a whole taskgroup again from the cache, which closes a run.
+AGGREGATE_MODULE = "mobile_llm_bench.aggregate"
+
 # How to launch a unit's child process. A run takes this as an argument so that orchestration can be
 # exercised without a device, and so that a test can stand in a child of its own.
 ChildCommand = Callable[["Plan", str], list[str]]
@@ -35,6 +38,9 @@ ChildCommand = Callable[["Plan", str], list[str]]
 # What a unit is made of when its own process dies: the units to retry it as, or nothing for a unit
 # that is already a task. A run takes this as an argument for the same reason as `ChildCommand`.
 UnitChildren = Callable[[str], tuple[str, ...]]
+
+# How to launch the aggregate step's child, for the same reason as `ChildCommand`.
+AggregateCommand = Callable[["Plan"], list[str]]
 
 
 # The fingerprint fields a results directory must agree with before a run may add to it, and how a
@@ -154,6 +160,18 @@ class UnitFiles:
 
 
 @dataclass(frozen=True)
+class AggregateFiles:
+    """Where the aggregate step's artifact lives inside a run's results directory.
+
+    The scores are filed under the taskgroup's own name, so they are never mistaken for one of the
+    units it is made of.
+    """
+
+    results: Path
+    log: Path
+
+
+@dataclass(frozen=True)
 class UnitFailure:
     """The unit that stopped a run, and where to read why."""
 
@@ -165,12 +183,30 @@ class UnitFailure:
     command: list[str]
 
     def describe(self) -> str:
-        if self.exit_code is None:
-            return f"{self.unit} left no result; its output is in {self.log}"
-        if self.exit_code < 0:
-            killed_by = _signal_name(-self.exit_code)
-            return f"{self.unit} was killed by {killed_by}; its output is in {self.log}"
-        return f"{self.unit} failed with exit code {self.exit_code}; its output is in {self.log}"
+        return _describe_exit(self.unit, self.log, self.exit_code)
+
+
+@dataclass(frozen=True)
+class AggregateFailure:
+    """The aggregate step that stopped a run, and where to read why."""
+
+    group: str
+    log: Path
+    # `None` when the child exited cleanly but left no aggregate result behind.
+    exit_code: int | None
+    # The exact command that produced the failure, so the step can be run again by hand.
+    command: list[str]
+
+    def describe(self) -> str:
+        return _describe_exit(f"the aggregate step for {self.group}", self.log, self.exit_code)
+
+
+@dataclass(frozen=True)
+class AggregateOutcome:
+    """What the aggregate step wrote, or why it could not."""
+
+    files: AggregateFiles
+    failure: AggregateFailure | None
 
 
 @dataclass(frozen=True)
@@ -178,9 +214,12 @@ class RunOutcome:
     """What a run got through, what it found already done, and what it did not get to."""
 
     completed: tuple[str, ...]
-    failure: UnitFailure | None
+    # The step that stopped the run, whether that was a unit or the closing aggregate pass.
+    failure: UnitFailure | AggregateFailure | None
     # Units whose result file was already there: a repeated invocation pays nothing for them.
     skipped: tuple[str, ...] = ()
+    # The aggregate step's artifact, absent when the run never got that far or had no such step.
+    aggregate: AggregateOutcome | None = None
 
 
 def run_benchmark(
@@ -188,10 +227,11 @@ def run_benchmark(
     *,
     child_command: ChildCommand | None = None,
     children_of: UnitChildren | None = None,
+    aggregate_command: AggregateCommand | None = None,
     force: bool = False,
     report: Callable[[str], None] | None = None,
 ) -> RunOutcome:
-    """Evaluate the units of a run a process each, skipping the ones already evaluated.
+    """Evaluate the units of a run a process each, then score the taskgroup as a whole.
 
     A repeated invocation continues where the last one stopped, so an interrupted or extended run
     pays only for what it has not got. `force` ignores what the directory already holds and
@@ -216,7 +256,7 @@ def run_benchmark(
         report=report,
         environment=child_environment(),
     )
-    failure = None
+    failure: UnitFailure | AggregateFailure | None = None
     for position, unit in enumerate(plan.units, start=1):
         progress = f"[{position}/{len(plan.units)}] "
         failure = evaluator.evaluate(unit, progress)
@@ -224,11 +264,55 @@ def run_benchmark(
             break
     if failure is None and claim_later:
         write_fingerprint(plan, results_dir)
+    # The numbers that get reported come last, from the harness's own aggregation of the group the
+    # units belong to. Every request it issues was answered by a unit, so it costs a weight load
+    # and no generation.
+    aggregate = None
+    if failure is None and plan.group is not None:
+        aggregate = run_aggregate(plan, aggregate_command=aggregate_command, report=report)
+        failure = aggregate.failure
     return RunOutcome(
         completed=tuple(evaluator.completed),
         failure=failure,
         skipped=tuple(evaluator.skipped),
+        aggregate=aggregate,
     )
+
+
+def run_aggregate(
+    plan: Plan,
+    *,
+    aggregate_command: AggregateCommand | None = None,
+    report: Callable[[str], None] | None = None,
+) -> AggregateOutcome:
+    """Score the whole taskgroup in a process of its own, from the responses the units cached.
+
+    The pass replaces whatever an earlier one left, so running it again reports the same numbers
+    rather than accumulating more, and a pass that dies leaves no scores for a later one to read.
+    """
+    group = plan.group
+    if group is None:
+        raise ValueError(
+            "a benchmark run narrowed with --tasks has no aggregate step: the taskgroup was never "
+            "evaluated as a whole"
+        )
+    check_fingerprint(plan, plan.results_dir)
+    plan.results_dir.mkdir(parents=True, exist_ok=True)
+    files = aggregate_files(plan.results_dir, group)
+    files.results.unlink(missing_ok=True)
+    command = (aggregate_command or build_aggregate_command)(plan)
+    if report is not None:
+        report(f"aggregate step: {group}")
+    exit_code = _spawn(command, files.log, child_environment())
+    if exit_code == 0 and files.results.exists():
+        return AggregateOutcome(files=files, failure=None)
+    return AggregateOutcome(
+        files=files,
+        failure=AggregateFailure(
+            group=group, log=files.log, exit_code=exit_code or None, command=command
+        ),
+    )
+
 
 
 class _Evaluator:
@@ -290,21 +374,26 @@ class _Evaluator:
         return None
 
     def _spawn(self, command: list[str], log: Path) -> int:
-        with log.open("w", encoding="utf-8") as output:
-            # One unit at a time, each in a process that has exited before the next one starts:
-            # bitsandbytes VRAM does not come back reliably within one process.
-            child = subprocess.run(
-                command,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                env=self.environment,
-                check=False,
-            )
-        return child.returncode
+        # One unit at a time, each in a process that has exited before the next one starts:
+        # bitsandbytes VRAM does not come back reliably within one process.
+        return _spawn(command, log, self.environment)
 
     def _emit(self, progress: str, depth: int, line: str) -> None:
         if self.report is not None:
             self.report(f"{progress}{'  ' * depth}{line}")
+
+
+def _spawn(command: list[str], log: Path, environment: Mapping[str, str]) -> int:
+    """Run one child to completion, keeping everything it said in `log`."""
+    with log.open("w", encoding="utf-8") as output:
+        child = subprocess.run(
+            command,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            env=dict(environment),
+            check=False,
+        )
+    return child.returncode
 
 
 def build_child_command(plan: Plan, unit: str) -> list[str]:
@@ -315,6 +404,21 @@ def build_child_command(plan: Plan, unit: str) -> list[str]:
         UNIT_MODULE,
         "--task",
         unit,
+        "--model-args",
+        json.dumps(dict(plan.model_args), sort_keys=True),
+        "--results-dir",
+        str(plan.results_dir),
+    ]
+
+
+def build_aggregate_command(plan: Plan) -> list[str]:
+    """The command that scores the whole taskgroup again from the run's response cache."""
+    return [
+        sys.executable,
+        "-m",
+        AGGREGATE_MODULE,
+        "--group",
+        str(plan.group),
         "--model-args",
         json.dumps(dict(plan.model_args), sort_keys=True),
         "--results-dir",
@@ -359,6 +463,11 @@ def unit_files(results_dir: Path, unit: str) -> UnitFiles:
         samples=results_dir / f"{unit}.samples.jsonl",
         log=results_dir / f"{unit}.log",
     )
+
+
+def aggregate_files(results_dir: Path, group: str) -> AggregateFiles:
+    results_dir = Path(results_dir)
+    return AggregateFiles(results=results_dir / f"{group}.json", log=results_dir / f"{group}.log")
 
 
 def check_fingerprint(plan: Plan, results_dir: Path, *, force: bool = False) -> bool:
@@ -410,9 +519,34 @@ def write_unit_results(results: Mapping[str, Any], results_dir: Path, unit: str)
     return files
 
 
+def write_aggregate_results(
+    results: Mapping[str, Any], results_dir: Path, group: str
+) -> AggregateFiles:
+    """Dump the whole taskgroup's scores, replacing whatever an earlier aggregate left.
+
+    Everything the harness returned is kept except the per-sample scores: the file's job is to
+    carry the group's own arithmetic — the weighted means and pooled standard errors it pooled
+    across the group's members — beside the per-task scores they were pooled from.
+    """
+    files = aggregate_files(results_dir, group)
+    scores = dict(results)
+    scores.pop("samples", None)
+    _replace_with_json(files.results, scores)
+    return files
+
+
 def _units_phrase(count: int) -> str:
     """How a number of units reads in a report line."""
     return f"{count} evaluation {'unit' if count == 1 else 'units'}"
+
+
+def _describe_exit(subject: str, log: Path, exit_code: int | None) -> str:
+    """How a child that stopped a run reads: what it was, how it ended, and where to look."""
+    if exit_code is None:
+        return f"{subject} left no result; its output is in {log}"
+    if exit_code < 0:
+        return f"{subject} was killed by {_signal_name(-exit_code)}; its output is in {log}"
+    return f"{subject} failed with exit code {exit_code}; its output is in {log}"
 
 
 def _signal_name(number: int) -> str:

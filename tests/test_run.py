@@ -5,15 +5,20 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from fakes import fake_results
+from fakes import fake_aggregate_results, fake_results
 
 from mobile_llm_bench import unit
 from mobile_llm_bench.plan import LEADERBOARD_GROUP, build_plan, harness_identity
 from mobile_llm_bench.run import (
+    AggregateFailure,
     FingerprintMismatch,
+    build_aggregate_command,
     build_child_command,
     cache_prefix,
+    run_aggregate,
     run_benchmark,
+    unit_files,
+    write_aggregate_results,
     write_fingerprint,
     write_unit_results,
 )
@@ -65,12 +70,51 @@ def test_a_unit_without_its_per_sample_scores_does_not_look_finished(tmp_path):
     assert not (tmp_path / "leaderboard_bbh.json").exists()
 
 
+def test_the_aggregate_file_carries_the_group_scores_the_harness_reported(tmp_path):
+    files = write_aggregate_results(fake_aggregate_results(), tmp_path, "leaderboard")
+
+    assert files.results == tmp_path / "leaderboard.json"
+    scores = json.loads(files.results.read_text())
+    # The weighted mean and pooled stderr the harness pooled across the group's members, not a
+    # number this project worked out for itself.
+    assert scores["groups"]["leaderboard"]["acc,none"] == 0.7314
+    assert scores["groups"]["leaderboard"]["acc_stderr,none"] == 0.0042
+    assert scores["results"]["leaderboard_bbh"]["acc,none"] == 0.5
+    assert scores["group_subtasks"]["leaderboard"] == ["leaderboard_bbh", "leaderboard_gpqa"]
+    assert "samples" not in scores, "the aggregate pass has no per-sample scores to keep"
+
+
+def test_the_aggregate_file_is_never_one_of_the_units_results_files(tmp_path):
+    plan = a_plan(tmp_path)
+
+    files = write_aggregate_results(fake_aggregate_results(), plan.results_dir, plan.group)
+
+    unit_results = {unit_files(plan.results_dir, name).results for name in plan.units}
+    unit_logs = {unit_files(plan.results_dir, name).log for name in plan.units}
+    assert files.results not in unit_results
+    assert files.log not in unit_logs
+    assert not (plan.results_dir / "leaderboard.samples.jsonl").exists()
+
+
+def test_running_the_aggregate_step_again_replaces_its_file(tmp_path):
+    written = write_aggregate_results(fake_aggregate_results(), tmp_path, "leaderboard")
+    # An earlier aggregate, with a number this pass no longer reports.
+    written.results.write_text('{"groups": {"leaderboard": {"acc,none": 0.1}}}', encoding="utf-8")
+
+    write_aggregate_results(fake_aggregate_results(), tmp_path, "leaderboard")
+
+    scores = json.loads(written.results.read_text())
+    assert scores["groups"]["leaderboard"]["acc,none"] == 0.7314
+    assert 0.1 not in scores["groups"]["leaderboard"].values()
+
+
 def a_plan(
     results_root,
     *,
     units=("leaderboard_bbh", "leaderboard_gpqa"),
     model_args=None,
     precision="4bit",
+    tasks=None,
 ):
     """A plan for a stub taskgroup, so no dataset is ever loaded by these tests."""
     index = {
@@ -79,6 +123,7 @@ def a_plan(
     return build_plan(
         "Qwen/Qwen2.5-0.5B",
         precision,
+        tasks=tasks,
         results_root=results_root,
         model_args=model_args,
         task_manager=SimpleNamespace(task_index=index),
@@ -255,7 +300,9 @@ def test_a_run_reports_each_unit_as_it_starts(stub_child, tmp_path):
 
     run_benchmark(plan, child_command=stub_child.build, report=reported.append)
 
-    assert [line.split()[1] for line in reported] == list(plan.units)
+    # Units are numbered progress lines; the closing aggregate pass reports itself as one.
+    assert [line.split()[1] for line in reported if line.startswith("[")] == list(plan.units)
+    assert reported[-1] == "aggregate step: leaderboard"
 
 
 INTERRUPTED_CHILD = """\
@@ -582,3 +629,232 @@ def test_a_unit_that_fails_loses_the_result_an_earlier_attempt_left(
     for unit in ("leaderboard_bbh", "leaderboard_bbh_a"):
         assert not (plan.results_dir / f"{unit}.json").exists()
         assert not (plan.results_dir / f"{unit}.samples.jsonl").exists()
+
+
+AGGREGATE_STUB = """\
+import json, os, sys
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+group, results = args["--group"], args["--results-dir"]
+trace = os.environ.get("STUB_AGGREGATE_TRACE")
+if trace:
+    with open(trace, "a", encoding="utf-8") as written:
+        written.write(f"start {group} {os.getpid()}\\n")
+print(f"scoring {group} again")
+if os.environ.get("STUB_AGGREGATE_FAIL"):
+    sys.stderr.write(f"{group} ran out of memory\\n")
+    sys.exit(137)
+with open(os.path.join(results, group + ".json"), "w", encoding="utf-8") as written:
+    json.dump({"results": {}, "groups": {group: {"acc,none": 0.5}}}, written)
+"""
+
+
+def _stub_aggregate_command(script, plan):
+    return [
+        sys.executable,
+        str(script),
+        "--group",
+        plan.group,
+        "--model-args",
+        json.dumps(dict(plan.model_args), sort_keys=True),
+        "--results-dir",
+        str(plan.results_dir),
+    ]
+
+
+@pytest.fixture(autouse=True)
+def aggregate_step(tmp_path, monkeypatch):
+    """Stand in for the aggregate step's child, so no test pays for a weight load."""
+    script = tmp_path / "stub_aggregate.py"
+    script.write_text(AGGREGATE_STUB)
+    monkeypatch.setattr(
+        "mobile_llm_bench.run.build_aggregate_command",
+        lambda plan: _stub_aggregate_command(script, plan),
+    )
+    return script
+
+
+@pytest.fixture
+def aggregate_child(aggregate_step, tmp_path, monkeypatch):
+    """The same stand-in, recording the processes it was started in."""
+    trace = tmp_path / "aggregate_trace.txt"
+    monkeypatch.setenv("STUB_AGGREGATE_TRACE", str(trace))
+    return SimpleNamespace(
+        build=lambda plan: _stub_aggregate_command(aggregate_step, plan),
+        trace=trace,
+        script=aggregate_step,
+    )
+
+
+def aggregate_events(aggregate_child):
+    return [tuple(line.split()) for line in aggregate_child.trace.read_text().splitlines()]
+
+
+def test_the_aggregate_command_names_the_group_and_the_parents_model_args(tmp_path):
+    plan = a_plan(tmp_path, model_args={"dtype": "bfloat16"})
+
+    command = build_aggregate_command(plan)
+
+    assert command[:3] == [sys.executable, "-m", "mobile_llm_bench.aggregate"]
+    assert command[command.index("--group") + 1] == LEADERBOARD_GROUP
+    assert json.loads(command[command.index("--model-args") + 1]) == {
+        "pretrained": "Qwen/Qwen2.5-0.5B",
+        "load_in_4bit": "true",
+        "dtype": "bfloat16",
+    }
+    assert command[command.index("--results-dir") + 1] == str(plan.results_dir)
+
+
+def test_the_aggregate_step_scores_the_group_in_a_process_of_its_own(aggregate_child, tmp_path):
+    plan = a_plan(tmp_path)
+
+    outcome = run_aggregate(plan, aggregate_command=aggregate_child.build)
+
+    assert outcome.failure is None
+    assert outcome.files.results == plan.results_dir / "leaderboard.json"
+    assert "scoring leaderboard again" in outcome.files.log.read_text()
+    assert json.loads(outcome.files.results.read_text())["groups"][LEADERBOARD_GROUP]
+    assert [event[1] for event in aggregate_events(aggregate_child)] == [LEADERBOARD_GROUP]
+
+
+def test_the_aggregate_step_names_itself_when_its_child_dies(
+    aggregate_child, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("STUB_AGGREGATE_FAIL", "1")
+    plan = a_plan(tmp_path)
+
+    outcome = run_aggregate(plan, aggregate_command=aggregate_child.build)
+
+    assert isinstance(outcome.failure, AggregateFailure)
+    assert outcome.failure.exit_code == 137
+    assert (
+        "the aggregate step for leaderboard failed with exit code 137"
+        in outcome.failure.describe()
+    )
+    assert str(outcome.failure.log) in outcome.failure.describe()
+    assert "ran out of memory" in outcome.failure.log.read_text()
+    assert not outcome.files.results.exists()
+
+
+def test_the_aggregate_step_leaves_no_earlier_pass_behind_when_its_child_dies(
+    aggregate_child, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("STUB_AGGREGATE_FAIL", "1")
+    plan = a_plan(tmp_path)
+    earlier = write_aggregate_results(fake_aggregate_results(), plan.results_dir, plan.group)
+
+    run_aggregate(plan, aggregate_command=aggregate_child.build)
+
+    assert not earlier.results.exists(), "a dead pass must not leave its numbers for a later one"
+
+
+def test_the_aggregate_step_fails_when_its_child_leaves_no_scores(aggregate_child, tmp_path):
+    plan = a_plan(tmp_path)
+
+    outcome = run_aggregate(
+        plan, aggregate_command=lambda plan: [sys.executable, "-c", "pass"]
+    )
+
+    assert outcome.failure.exit_code is None
+    assert outcome.failure.describe() == (
+        f"the aggregate step for leaderboard left no result; its output is in {outcome.files.log}"
+    )
+
+
+def test_the_aggregate_step_refuses_a_directory_that_recorded_another_run(
+    aggregate_child, tmp_path
+):
+    recorded = a_plan(tmp_path, model_args={"revision": "1a2b3c4"})
+    write_fingerprint(recorded, recorded.results_dir)
+
+    with pytest.raises(FingerprintMismatch) as excinfo:
+        run_aggregate(a_plan(tmp_path), aggregate_command=aggregate_child.build)
+
+    assert "revision" in excinfo.value.describe()
+    assert not aggregate_child.trace.exists(), "nothing may be scored before the refusal"
+
+
+def test_the_aggregate_step_refuses_a_plan_narrowed_to_some_units(aggregate_child, tmp_path):
+    plan = a_plan(tmp_path, tasks=("leaderboard_bbh",))
+
+    with pytest.raises(ValueError, match="--tasks"):
+        run_aggregate(plan, aggregate_command=aggregate_child.build)
+
+    assert not aggregate_child.trace.exists()
+
+
+def test_a_finished_run_ends_with_the_aggregate_step(aggregate_child, stub_child, tmp_path):
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(
+        plan, child_command=stub_child.build, aggregate_command=aggregate_child.build
+    )
+
+    assert outcome.failure is None
+    assert outcome.completed == plan.units
+    assert outcome.aggregate.files.results == plan.results_dir / "leaderboard.json"
+    assert outcome.aggregate.failure is None
+    assert aggregate_child.trace.exists()
+
+
+def test_a_run_whose_units_are_all_done_still_reports_the_group_scores(
+    aggregate_child, stub_child, tmp_path
+):
+    plan = a_plan(tmp_path)
+    run_benchmark(plan, child_command=stub_child.build, aggregate_command=aggregate_child.build)
+    stub_child.trace.unlink()
+    aggregate_child.trace.unlink()
+
+    outcome = run_benchmark(
+        plan, child_command=stub_child.build, aggregate_command=aggregate_child.build
+    )
+
+    assert outcome.skipped == plan.units
+    assert not stub_child.trace.exists(), "no unit may be evaluated a second time"
+    # The aggregate pass runs anyway, replacing its own file rather than reading it back.
+    assert [event[1] for event in aggregate_events(aggregate_child)] == [LEADERBOARD_GROUP]
+    assert outcome.aggregate.files.results.exists()
+
+
+def test_a_run_that_stopped_at_a_unit_never_reaches_the_aggregate_step(
+    aggregate_child, stub_child, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_gpqa")
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(
+        plan, child_command=stub_child.build, aggregate_command=aggregate_child.build
+    )
+
+    assert outcome.failure.unit == "leaderboard_gpqa"
+    assert outcome.aggregate is None
+    assert not aggregate_child.trace.exists()
+    assert not (plan.results_dir / "leaderboard.json").exists()
+
+
+def test_a_narrowed_run_has_no_aggregate_step(aggregate_child, stub_child, tmp_path):
+    plan = a_plan(tmp_path, tasks=("leaderboard_bbh",))
+
+    outcome = run_benchmark(
+        plan, child_command=stub_child.build, aggregate_command=aggregate_child.build
+    )
+
+    assert outcome.completed == ("leaderboard_bbh",)
+    assert outcome.aggregate is None
+    assert not aggregate_child.trace.exists()
+
+
+def test_an_aggregate_step_that_dies_fails_the_run_after_every_unit_finished(
+    aggregate_child, stub_child, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("STUB_AGGREGATE_FAIL", "1")
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(
+        plan, child_command=stub_child.build, aggregate_command=aggregate_child.build
+    )
+
+    assert outcome.completed == plan.units
+    assert isinstance(outcome.failure, AggregateFailure)
+    assert "ran out of memory" in outcome.failure.log.read_text()
+    assert not (plan.results_dir / "leaderboard.json").exists()
