@@ -35,6 +35,13 @@ A store of model responses keyed by the request that produced them and by nothin
 carries no identity of the **target model** or precision that filled it.
 _Avoid_: results cache, sample store
 
+**Fingerprint**:
+The record a results directory keeps of the **target model**, its revision, the **precision label**
+and the resolved model arguments its numbers belong to, since the **response cache** carries no
+identity of its own. A directory whose **fingerprint** differs from the current invocation is
+refused before any inference, unless the user forces it.
+_Avoid_: metadata, manifest, config, run info
+
 **Precision label**:
 The `4bit` or `8bit` name a **benchmark run** is filed under, which records its precision without
 describing its **quantization configuration**.

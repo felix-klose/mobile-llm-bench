@@ -8,8 +8,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from json import JSONDecodeError
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +29,11 @@ UNIT_MODULE = "mobile_llm_bench.unit"
 # How to launch a unit's child process. A run takes this as an argument so that orchestration can be
 # exercised without a device, and so that a test can stand in a child of its own.
 ChildCommand = Callable[["Plan", str], list[str]]
+
+
+# The fingerprint fields a results directory must agree with before a run may add to it, and how a
+# refusal names them.
+_GATED_FIELDS = {"model": "target model", "revision": "revision", "precision": "precision label"}
 
 
 @dataclass(frozen=True)
@@ -62,7 +66,11 @@ class Fingerprint:
 
     @classmethod
     def read(cls, results_dir: Path) -> Fingerprint | None:
-        """What a results directory recorded, or `None` if it has no record yet."""
+        """What a results directory recorded, or `None` if it has no record yet.
+
+        A record that cannot be read is a `FingerprintMismatch`: it says nothing in favour of the
+        directory, and silence would reuse whatever numbers are already in it.
+        """
         path = Path(results_dir) / FINGERPRINT_NAME
         if not path.exists():
             return None
@@ -76,20 +84,13 @@ class Fingerprint:
                 model_args=dict(record["model_args"]),
                 harness=dict(record["harness"]),
             )
-        except (JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             raise FingerprintMismatch(
                 results_dir, [f"{FINGERPRINT_NAME} is not a fingerprint this run can read: {exc}"]
             ) from exc
 
     def record(self) -> dict[str, Any]:
-        return {
-            "model": self.model,
-            "revision": self.revision,
-            "precision": self.precision,
-            "runner": self.runner,
-            "model_args": dict(self.model_args),
-            "harness": dict(self.harness),
-        }
+        return asdict(self)
 
     def differences(self, current: Fingerprint) -> tuple[str, ...]:
         """How this record differs from what a run is about to evaluate, field by field.
@@ -98,15 +99,16 @@ class Fingerprint:
         target model, revision, precision label and model arguments.
         """
         found = [
-            f"{field}: {_show(getattr(self, field))} -> {_show(getattr(current, field))}"
-            for field in ("model", "revision", "precision")
+            f"{label}: {_value_or_unset(getattr(self, field))}"
+            f" -> {_value_or_unset(getattr(current, field))}"
+            for field, label in _GATED_FIELDS.items()
             if getattr(self, field) != getattr(current, field)
         ]
         # The revision is reported above, under its own name.
         keys = (set(self.model_args) | set(current.model_args)) - {"revision"}
         found.extend(
-            f"model_args.{key}: {_show(self.model_args.get(key))}"
-            f" -> {_show(current.model_args.get(key))}"
+            f"model_args.{key}: {_value_or_unset(self.model_args.get(key))}"
+            f" -> {_value_or_unset(current.model_args.get(key))}"
             for key in sorted(keys)
             if self.model_args.get(key) != current.model_args.get(key)
         )
@@ -125,12 +127,14 @@ class FingerprintMismatch(RuntimeError):
         lines = [
             f"{self.results_dir} does not describe this benchmark run:",
             *(f"  {difference}" for difference in self.differences),
-            "nothing was evaluated; rerun with --force to overwrite the record and reuse it",
+            "nothing was evaluated; rerun with --force to file this configuration under the "
+            "same directory",
         ]
         return "\n".join(lines)
 
 
-def _show(value: Any) -> str:
+def _value_or_unset(value: Any) -> str:
+    """How a fingerprint field reads in a refusal: a value, or the word for one that was not set."""
     return "unset" if value is None else str(value)
 
 
@@ -189,18 +193,20 @@ def run_benchmark(
     child_command = child_command or build_child_command
     results_dir = plan.results_dir
     results_dir.mkdir(parents=True, exist_ok=True)
-    # The directory's identity is settled before any inference, so a directory shared by two
-    # configurations is refused while refusing is still free, and an interrupted directory still
-    # says what it is.
-    check_fingerprint(plan, results_dir, force=force)
-    write_fingerprint(plan, results_dir)
+    # A directory this run owns says so before any inference, so even an interrupted one is
+    # readable. A directory that recorded a different configuration keeps its old record until this
+    # run has replaced every unit in it: a forced run that dies half way must leave the directory
+    # refused by the next invocation, not claimed by numbers it only partly filled.
+    claim_later = not check_fingerprint(plan, results_dir, force=force)
+    if not claim_later:
+        write_fingerprint(plan, results_dir)
 
     environment = child_environment()
     completed: list[str] = []
     skipped: list[str] = []
     for position, unit in enumerate(plan.units, start=1):
         files = unit_files(results_dir, unit)
-        if not force and files.results.exists():
+        if not force and is_finished(files):
             skipped.append(unit)
             if report is not None:
                 report(f"[{position}/{len(plan.units)}] {unit} (already evaluated, skipped)")
@@ -220,10 +226,11 @@ def run_benchmark(
             )
         if child.returncode != 0:
             return _halted(completed, skipped, unit, files.log, child.returncode, command)
-        # The results file is what says a unit finished, so it is what has to be there.
-        if not files.results.exists():
+        if not is_finished(files):
             return _halted(completed, skipped, unit, files.log, None, command)
         completed.append(unit)
+    if claim_later:
+        write_fingerprint(plan, results_dir)
     return RunOutcome(completed=tuple(completed), failure=None, skipped=tuple(skipped))
 
 
@@ -273,6 +280,11 @@ def cache_prefix(results_dir: Path) -> Path:
     return Path(results_dir) / CACHE_PREFIX
 
 
+def is_finished(files: UnitFiles) -> bool:
+    """The results file is what says a unit finished, so it is what has to be there."""
+    return files.results.exists()
+
+
 def unit_files(results_dir: Path, unit: str) -> UnitFiles:
     results_dir = Path(results_dir)
     return UnitFiles(
@@ -282,8 +294,12 @@ def unit_files(results_dir: Path, unit: str) -> UnitFiles:
     )
 
 
-def check_fingerprint(plan: Plan, results_dir: Path, *, force: bool = False) -> None:
-    """Refuse a results directory that recorded a different run, unless the user forces it."""
+def check_fingerprint(plan: Plan, results_dir: Path, *, force: bool = False) -> bool:
+    """Whether a results directory belongs to this run, refusing it unless the user forces it.
+
+    `False` only for a directory that recorded a *different* run which the user forced past: it
+    keeps that record until this run has replaced everything in it.
+    """
     try:
         recorded = Fingerprint.read(results_dir)
     except FingerprintMismatch:
@@ -291,12 +307,13 @@ def check_fingerprint(plan: Plan, results_dir: Path, *, force: bool = False) -> 
         # way out of it, so it must not be a dead end either.
         if not force:
             raise
-        return
+        return True
     if recorded is None:
-        return
+        return True
     differences = recorded.differences(Fingerprint.of(plan))
     if differences and not force:
         raise FingerprintMismatch(results_dir, differences)
+    return not differences
 
 
 def write_fingerprint(plan: Plan, results_dir: Path) -> Path:

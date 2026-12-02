@@ -60,8 +60,9 @@ interrupted or extended run pays only for what it has not got.
 
 The response cache carries no identity of the model that filled it, so `run.json` is compared before
 any inference: a directory that recorded a different model, revision, precision label or set of
-model arguments is refused, naming the field that differs. `--force` accepts the mismatch, rewrites
-`run.json` and evaluates every planned unit again.
+model arguments is refused, naming the field that differs. `--force` accepts the mismatch and
+evaluates every planned unit again; the new `run.json` is written once every unit has been replaced,
+so a forced run that dies half way is still refused by the next invocation.
 
 ```bash
 python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit

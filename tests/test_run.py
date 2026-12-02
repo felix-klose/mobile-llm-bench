@@ -398,7 +398,7 @@ def test_a_fingerprint_recording_another_precision_label_is_refused(stub_child, 
     with pytest.raises(FingerprintMismatch) as excinfo:
         run_benchmark(plan, child_command=stub_child.build)
 
-    assert "precision: 8bit -> 4bit" in excinfo.value.describe()
+    assert "precision label: 8bit -> 4bit" in excinfo.value.describe()
 
 
 def test_forcing_past_a_mismatch_records_what_the_directory_now_holds(stub_child, tmp_path):
@@ -441,3 +441,20 @@ def test_a_record_that_cannot_be_read_is_refused_and_force_replaces_it(stub_chil
 
     assert outcome.completed == plan.units
     assert json.loads((plan.results_dir / "run.json").read_text())["model"] == "Qwen/Qwen2.5-0.5B"
+
+
+def test_a_forced_run_that_dies_leaves_the_old_record_in_place(stub_child, tmp_path, monkeypatch):
+    recorded = a_plan(tmp_path, model_args={"dtype": "bfloat16"})
+    run_benchmark(recorded, child_command=stub_child.build)
+    current = a_plan(tmp_path, model_args={"dtype": "float16"})
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_gpqa")
+
+    outcome = run_benchmark(current, child_command=stub_child.build, force=True)
+
+    assert outcome.failure is not None
+    # Only some of the units were replaced, so the newer configuration may not claim the directory:
+    # the next invocation has to be refused rather than skip the untouched units.
+    record = json.loads((current.results_dir / "run.json").read_text())
+    assert record["model_args"]["dtype"] == "bfloat16"
+    with pytest.raises(FingerprintMismatch):
+        run_benchmark(current, child_command=stub_child.build)
