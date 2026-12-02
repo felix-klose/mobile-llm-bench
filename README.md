@@ -49,6 +49,17 @@ python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit --dry-
 evaluation units, without a CUDA device, a weight load or a dataset download. The unit list is read
 from the installed harness's own `leaderboard` group, so it cannot drift from what will be run.
 
+Without `--dry-run` the run evaluates every unit, each in a process of its own, one
+`simple_evaluate(tasks=[unit])` call per process, all sharing the response cache in
+`<results-dir>/responses_rank0.db`. A finished unit leaves `<unit>.json`, `<unit>.samples.jsonl` and
+`<unit>.log`; `run.json` records what filled the directory. A unit that cannot be evaluated stops
+the run with a non-zero exit code, naming the unit, its log and the command that re-runs it by hand.
+Interrupting a run keeps the cache, so the responses already answered are not paid for twice.
+
+```bash
+python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit
+```
+
 ## Tests
 
 ```bash

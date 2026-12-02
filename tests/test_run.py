@@ -1,0 +1,263 @@
+import json
+import signal
+import sqlite3
+import sys
+from types import SimpleNamespace
+
+import pytest
+from fakes import fake_results
+
+from mobile_llm_bench import unit
+from mobile_llm_bench.plan import LEADERBOARD_GROUP, build_plan, harness_identity
+from mobile_llm_bench.run import (
+    build_child_command,
+    run_benchmark,
+    write_fingerprint,
+    write_unit_results,
+)
+
+
+def test_a_finished_unit_leaves_its_scores_in_the_results_directory(tmp_path):
+    files = write_unit_results(fake_results(), tmp_path, "leaderboard_bbh")
+
+    assert files.results == tmp_path / "leaderboard_bbh.json"
+    scores = json.loads(files.results.read_text())
+    assert scores["results"]["leaderboard_bbh"]["acc,none"] == 0.5
+    # Numpy scalars reach us from the harness; they have to land as JSON numbers, not strings.
+    assert scores["results"]["leaderboard_bbh"]["acc_stderr,none"] == 0.25
+    assert "samples" not in scores
+
+
+def test_a_finished_unit_leaves_one_line_of_per_sample_scores(tmp_path):
+    files = write_unit_results(fake_results(), tmp_path, "leaderboard_bbh")
+
+    assert files.samples == tmp_path / "leaderboard_bbh.samples.jsonl"
+    lines = [json.loads(line) for line in files.samples.read_text().splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["task"] == "leaderboard_bbh"
+    assert lines[0]["doc_id"] == 0
+    assert lines[0]["acc"] == 1.0
+
+
+def test_a_unit_of_several_tasks_names_the_task_of_each_sample(tmp_path):
+    results = fake_results("bbh_causal_judgement", "bbh_date_understanding")
+
+    files = write_unit_results(results, tmp_path, "leaderboard_bbh")
+
+    lines = [json.loads(line) for line in files.samples.read_text().splitlines()]
+    assert [line["task"] for line in lines] == ["bbh_causal_judgement", "bbh_date_understanding"]
+    assert set(json.loads(files.results.read_text())["results"]) == {
+        "bbh_causal_judgement",
+        "bbh_date_understanding",
+    }
+
+
+def a_plan(results_root, *, units=("leaderboard_bbh", "leaderboard_gpqa"), model_args=None):
+    """A plan for a stub taskgroup, so no dataset is ever loaded by these tests."""
+    index = {
+        LEADERBOARD_GROUP: SimpleNamespace(cfg={"group": LEADERBOARD_GROUP, "task": list(units)})
+    }
+    return build_plan(
+        "Qwen/Qwen2.5-0.5B",
+        "4bit",
+        results_root=results_root,
+        model_args=model_args,
+        task_manager=SimpleNamespace(task_index=index),
+    )
+
+
+def test_a_run_records_its_fingerprint_beside_the_cache(tmp_path):
+    plan = a_plan(tmp_path, model_args={"dtype": "bfloat16"})
+
+    recorded = write_fingerprint(plan, plan.results_dir)
+
+    assert recorded == plan.results_dir / "run.json"
+    fingerprint = json.loads(recorded.read_text())
+    assert fingerprint["model"] == "Qwen/Qwen2.5-0.5B"
+    assert fingerprint["precision"] == "4bit"
+    assert fingerprint["model_args"] == {
+        "pretrained": "Qwen/Qwen2.5-0.5B",
+        "load_in_4bit": "true",
+        "dtype": "bfloat16",
+    }
+    assert fingerprint["harness"]["version"]
+    assert fingerprint["harness"]["commit"] == harness_identity().commit
+
+
+def test_the_child_command_names_the_unit_and_the_parents_model_args(tmp_path):
+    plan = a_plan(tmp_path, model_args={"dtype": "bfloat16"})
+
+    command = build_child_command(plan, "leaderboard_gpqa", plan.results_dir)
+
+    assert command[:3] == [sys.executable, "-m", "mobile_llm_bench.unit"]
+    assert command[command.index("--task") + 1] == "leaderboard_gpqa"
+    assert json.loads(command[command.index("--model-args") + 1]) == {
+        "pretrained": "Qwen/Qwen2.5-0.5B",
+        "load_in_4bit": "true",
+        "dtype": "bfloat16",
+    }
+    assert command[command.index("--results-dir") + 1] == str(plan.results_dir)
+
+
+def test_a_units_child_command_rebuilds_that_units_files_on_its_own(monkeypatch, tmp_path):
+    """The command is the whole recipe: no parent state, only the plan's own arguments."""
+    plan = a_plan(tmp_path, units=("leaderboard_bbh",))
+    command = build_child_command(plan, "leaderboard_bbh", plan.results_dir)
+    monkeypatch.setattr("lm_eval.simple_evaluate", lambda **kwargs: fake_results(*kwargs["tasks"]))
+
+    assert unit.main(command[3:]) == 0
+
+    scores = json.loads((plan.results_dir / "leaderboard_bbh.json").read_text())
+    assert scores["results"]["leaderboard_bbh"]["acc,none"] == 0.5
+    assert (plan.results_dir / "leaderboard_bbh.samples.jsonl").exists()
+
+
+STUB_CHILD = """\
+import json, os, sys
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+task, results = args["--task"], args["--results-dir"]
+with open(os.environ["STUB_TRACE"], "a", encoding="utf-8") as trace:
+    trace.write(f"start {task} {os.getpid()}\\n")
+print(f"pretending to evaluate {task}")
+if task in os.environ.get("STUB_FAIL", "").split(","):
+    sys.stderr.write(f"{task} ran out of memory\\n")
+    sys.exit(137)
+if task not in os.environ.get("STUB_NO_RESULT", "").split(","):
+    with open(os.path.join(results, task + ".json"), "w", encoding="utf-8") as written:
+        json.dump({"results": {task: {"name": task}}}, written)
+with open(os.environ["STUB_TRACE"], "a", encoding="utf-8") as trace:
+    trace.write(f"end {task} {os.getpid()}\\n")
+"""
+
+
+@pytest.fixture
+def stub_child(tmp_path, monkeypatch):
+    """A stand-in for a unit's child process: records what ran, writes a result, can die on cue."""
+    script = tmp_path / "stub_child.py"
+    script.write_text(STUB_CHILD)
+    trace = tmp_path / "trace.txt"
+    monkeypatch.setenv("STUB_TRACE", str(trace))
+
+    def build(plan, unit, results_dir):
+        return [sys.executable, str(script), "--task", unit, "--results-dir", str(results_dir)]
+
+    return SimpleNamespace(build=build, trace=trace, script=script, dir=tmp_path)
+
+
+def stub_events(stub_child):
+    return [tuple(line.split()) for line in stub_child.trace.read_text().splitlines()]
+
+
+def test_each_unit_is_evaluated_in_a_process_of_its_own(stub_child, tmp_path):
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(plan, child_command=stub_child.build)
+
+    assert outcome.failure is None
+    assert outcome.completed == plan.units
+    events = stub_events(stub_child)
+    assert [event[0] for event in events] == ["start", "end", "start", "end"]
+    assert [event[1] for event in events] == [
+        unit_name for unit_name in plan.units for _ in ("start", "end")
+    ]
+    # Each unit's process has exited before the next one starts.
+    assert len({event[2] for event in events}) == len(plan.units)
+
+
+def test_every_unit_leaves_a_log_of_what_its_child_said(stub_child, tmp_path):
+    plan = a_plan(tmp_path)
+
+    run_benchmark(plan, child_command=stub_child.build)
+
+    for unit_name in plan.units:
+        log = plan.results_dir / f"{unit_name}.log"
+        assert f"pretending to evaluate {unit_name}" in log.read_text()
+
+
+def test_a_failed_unit_fails_the_run_and_names_itself(stub_child, tmp_path, monkeypatch):
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_bbh")
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(plan, child_command=stub_child.build)
+
+    assert not outcome.ok
+    assert outcome.failure.unit == "leaderboard_bbh"
+    assert outcome.failure.exit_code != 0
+    assert "ran out of memory" in outcome.failure.log.read_text()
+    # A unit that did not finish leaves no result, and the run does not go on pretending.
+    assert not (plan.results_dir / "leaderboard_bbh.json").exists()
+    assert outcome.completed == ()
+    assert [event[1] for event in stub_events(stub_child)] == ["leaderboard_bbh"]
+
+
+def test_the_fingerprint_is_recorded_before_the_first_unit(stub_child, tmp_path, monkeypatch):
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_bbh")
+    plan = a_plan(tmp_path)
+
+    run_benchmark(plan, child_command=stub_child.build)
+
+    assert json.loads((plan.results_dir / "run.json").read_text())["model"] == "Qwen/Qwen2.5-0.5B"
+
+
+def test_a_child_that_leaves_no_result_fails_the_run(stub_child, tmp_path, monkeypatch):
+    monkeypatch.setenv("STUB_NO_RESULT", "leaderboard_gpqa")
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(plan, child_command=stub_child.build)
+
+    assert outcome.failure.unit == "leaderboard_gpqa"
+    assert outcome.completed == ("leaderboard_bbh",)
+
+
+def test_a_run_reports_each_unit_as_it_starts(stub_child, tmp_path):
+    plan = a_plan(tmp_path)
+    reported = []
+
+    run_benchmark(plan, child_command=stub_child.build, report=reported.append)
+
+    assert [line.split()[1] for line in reported] == list(plan.units)
+
+
+INTERRUPTED_CHILD = """\
+import os, signal, sqlite3, sys
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+results = args["--results-dir"]
+with sqlite3.connect(os.path.join(results, "responses_rank0.db")) as db:
+    db.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)")
+    db.execute("INSERT OR REPLACE INTO kv VALUES ('answered-request', 'a response')")
+print("answered one request, then died")
+sys.stdout.flush()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+
+def test_a_child_killed_part_way_through_leaves_a_cache_the_next_run_builds_on(tmp_path):
+    script = tmp_path / "interrupted_child.py"
+    script.write_text(INTERRUPTED_CHILD)
+    plan = a_plan(tmp_path, units=("leaderboard_bbh",))
+
+    outcome = run_benchmark(
+        plan,
+        child_command=lambda plan, unit, results_dir: [
+            sys.executable,
+            str(script),
+            "--task",
+            unit,
+            "--results-dir",
+            str(results_dir),
+        ],
+    )
+
+    assert not outcome.ok
+    assert outcome.failure.exit_code == -signal.SIGKILL
+    assert "SIGKILL" in outcome.failure.describe()
+    # What the dead child answered is still there for the next invocation, inside the run's own
+    # directory rather than anywhere the harness chose.
+    cache = plan.results_dir / "responses_rank0.db"
+    with sqlite3.connect(cache) as db:
+        assert db.execute("SELECT value FROM kv WHERE key = 'answered-request'").fetchall() == [
+            ("a response",)
+        ]
+    assert "answered one request, then died" in outcome.failure.log.read_text()

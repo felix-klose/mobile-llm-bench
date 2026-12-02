@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from mobile_llm_bench.cli import main
+from mobile_llm_bench.run import RunOutcome
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -81,11 +82,55 @@ def test_an_unknown_precision_label_is_rejected_by_the_parser(capsys):
     assert excinfo.value.code == 2
 
 
-def test_a_run_without_dry_run_reports_that_execution_is_missing(capsys):
-    exit_code, _, err = dry_run(capsys)
+def test_a_run_without_dry_run_evaluates_the_planned_units(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(
+        "mobile_llm_bench.cli.run_benchmark",
+        lambda plan, **kwargs: RunOutcome(completed=plan.units, failure=None),
+    )
+
+    exit_code = main(
+        [
+            "run",
+            "--model",
+            "Qwen/Qwen2.5-0.5B",
+            "--precision",
+            "4bit",
+            "--results-root",
+            str(tmp_path),
+            "--tasks",
+            "leaderboard_bbh",
+        ]
+    )
+    out = capsys.readouterr().out
+
+    assert exit_code == 0
+    assert "1 evaluation unit" in out
+    assert str(tmp_path / "Qwen/Qwen2.5-0.5B/4bit") in out
+
+
+def test_a_unit_that_cannot_be_evaluated_fails_the_run_and_names_itself(tmp_path, capsys):
+    """A real child process, which cannot load this model, so the run reports it rather than a score."""
+    exit_code = main(
+        [
+            "run",
+            "--model",
+            str(tmp_path / "no-such-model"),
+            "--precision",
+            "4bit",
+            "--results-root",
+            str(tmp_path / "results"),
+            "--tasks",
+            "leaderboard_bbh",
+        ]
+    )
+    err = capsys.readouterr().err
 
     assert exit_code != 0
-    assert "--dry-run" in err
+    assert "leaderboard_bbh" in err
+    [log] = list((tmp_path / "results").rglob("leaderboard_bbh.log"))
+    assert log.read_text(), "the child's output has to be kept somewhere"
+    assert str(log) in err
+    assert "mobile_llm_bench.unit" in err, "the failure has to be re-runnable by hand"
 
 
 def test_the_module_entry_point_plans_without_a_cuda_device():

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from collections.abc import Sequence
 
 from mobile_llm_bench import plan as planning
 from mobile_llm_bench.plan import PRECISION_FLAGS, Plan
+from mobile_llm_bench.run import build_child_command, run_benchmark
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -83,13 +85,24 @@ def _run(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(render_plan(plan))
         return 0
+    return _execute(plan)
 
-    print(
-        "error: executing a benchmark run is not implemented yet; "
-        "pass --dry-run to inspect the plan",
-        file=sys.stderr,
-    )
-    return 2
+
+def _execute(plan: Plan) -> int:
+    try:
+        outcome = run_benchmark(plan, report=lambda line: print(line, flush=True))
+    except KeyboardInterrupt:
+        # The response cache keeps every request answered so far; saying so is the useful part.
+        print(f"\ninterrupted; {plan.results_dir} keeps what was answered", file=sys.stderr)
+        return 130
+    if outcome.failure is not None:
+        print(f"error: {outcome.failure.describe()}", file=sys.stderr)
+        command = build_child_command(plan, outcome.failure.unit, plan.results_dir)
+        print(f"rerun it with: {shlex.join(command)}", file=sys.stderr)
+        return 1
+    unit_word = "unit" if len(outcome.completed) == 1 else "units"
+    print(f"evaluated {len(outcome.completed)} evaluation {unit_word} in {plan.results_dir}")
+    return 0
 
 
 def render_plan(plan: Plan) -> str:

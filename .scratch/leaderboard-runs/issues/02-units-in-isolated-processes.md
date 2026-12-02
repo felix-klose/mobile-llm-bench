@@ -12,9 +12,9 @@ whole point of the split.
 
 **Status:** ready-for-agent
 
-- [ ] Each unit is evaluated in a process that exits before the next unit starts.
-- [ ] A single failed unit fails the run with a non-zero exit code, and the failure is attributable to the unit that caused it.
-- [ ] Every completed unit leaves a results file, per-sample scores and a log in the run's results directory.
-- [ ] Interrupting a run part-way through a unit leaves a response cache that a later invocation reuses for the requests already answered.
-- [ ] A unit can be re-run by hand with the same model args the parent used, without reconstructing the parent's state.
-- [ ] The cache lives inside the model/precision results directory, so nothing outside that directory can answer this run's requests.
+- [x] Each unit is evaluated in a process that exits before the next unit starts.
+- [x] A single failed unit fails the run with a non-zero exit code, and the failure is attributable to the unit that caused it.
+- [x] Every completed unit leaves a results file, per-sample scores and a log in the run's results directory.
+- [x] Interrupting a run part-way through a unit leaves a response cache that a later invocation reuses for the requests already answered.
+- [x] A unit can be re-run by hand with the same model args the parent used, without reconstructing the parent's state.
+- [x] The cache lives inside the model/precision results directory, so nothing outside that directory can answer this run's requests.
