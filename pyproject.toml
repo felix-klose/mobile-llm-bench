@@ -21,18 +21,33 @@ dependencies = [
     # Same floor transformers enforces (BITSANDBYTES_MIN_VERSION).
     "bitsandbytes>=0.46.1",
     "torch>=2.6",
+    # The leaderboard taskgroup's own dependencies, which the harness keeps in its `math`,
+    # `ifeval` and `sentencepiece` extras and imports from task modules: without them
+    # leaderboard_math_hard cannot score, leaderboard_ifeval cannot post-process and
+    # leaderboard_mmlu_pro cannot tokenize. Declared here for the same reason as `hf` above.
+    "sympy>=1.12",
+    "antlr4-python3-runtime==4.11",
+    "math_verify[antlr4_11_0]",
+    "langdetect",
+    "immutabledict",
+    "sentencepiece>=0.1.98",
 ]
 
 [project.optional-dependencies]
-dev = ["ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6"]
 
 [tool.uv.sources]
 lm-eval-bnb = { path = "plugins/lm-eval-bnb", editable = true }
 
-# This project is an environment manifest, not an importable package: it pins what a benchmark run
-# executes. Benchmark code added later belongs under src/mobile_llm_bench/.
+# This project pins what a benchmark run executes; the orchestration around it lives in
+# src/mobile_llm_bench/.
 [tool.setuptools]
-packages = []
+packages = ["mobile_llm_bench"]
+package-dir = { "" = "src" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 100

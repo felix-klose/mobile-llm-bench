@@ -1,0 +1,116 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from mobile_llm_bench.cli import main
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+def dry_run(capsys, *args):
+    exit_code = main(["run", "--model", "Qwen/Qwen2.5-0.5B", "--precision", "4bit", *args])
+    captured = capsys.readouterr()
+    return exit_code, captured.out, captured.err
+
+
+def test_dry_run_prints_the_plan_and_succeeds(capsys):
+    exit_code, out, _ = dry_run(capsys, "--dry-run")
+
+    assert exit_code == 0
+    assert "results/Qwen/Qwen2.5-0.5B/4bit" in out
+    assert "load_in_4bit=true" in out
+    assert "pretrained=Qwen/Qwen2.5-0.5B" in out
+    assert "lm-eval" in out
+
+
+def test_dry_run_names_every_evaluation_unit(capsys):
+    _, out, _ = dry_run(capsys, "--dry-run")
+
+    for unit in (
+        "leaderboard_mmlu_pro",
+        "leaderboard_bbh",
+        "leaderboard_gpqa",
+        "leaderboard_math_hard",
+        "leaderboard_ifeval",
+        "leaderboard_musr",
+    ):
+        assert unit in out
+    assert "6" in out
+
+
+def test_dry_run_shows_the_eight_bit_label_and_its_flag(capsys):
+    exit_code = main(["run", "--model", "Qwen/Qwen2.5-0.5B", "--precision", "8bit", "--dry-run"])
+    out = capsys.readouterr().out
+
+    assert exit_code == 0
+    assert "load_in_8bit=true" in out
+    assert "load_in_4bit" not in out
+    assert "results/Qwen/Qwen2.5-0.5B/8bit" in out
+
+
+def test_dry_run_passes_model_args_through(capsys):
+    _, out, _ = dry_run(capsys, "--dry-run", "--model-args", "dtype=bfloat16,batch_size=auto")
+
+    assert "dtype=bfloat16" in out
+    assert "batch_size=auto" in out
+
+
+def test_dry_run_narrows_the_units_to_the_named_tasks(capsys):
+    _, out, _ = dry_run(capsys, "--dry-run", "--tasks", "leaderboard_bbh")
+
+    assert "leaderboard_bbh" in out
+    assert "leaderboard_mmlu_pro" not in out
+    assert "evaluation unit (1)" in out
+
+
+def test_a_task_outside_the_taskgroup_is_a_usage_error(capsys):
+    exit_code, out, err = dry_run(capsys, "--dry-run", "--tasks", "leaderboard_bbh_nope")
+
+    assert exit_code != 0
+    assert "leaderboard_bbh_nope" in err
+    assert "results/" not in out
+
+
+def test_an_unknown_precision_label_is_rejected_by_the_parser(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        main(["run", "--model", "Qwen/Qwen2.5-0.5B", "--precision", "3bit", "--dry-run"])
+
+    assert excinfo.value.code == 2
+
+
+def test_a_run_without_dry_run_reports_that_execution_is_missing(capsys):
+    exit_code, _, err = dry_run(capsys)
+
+    assert exit_code != 0
+    assert "--dry-run" in err
+
+
+def test_the_module_entry_point_plans_without_a_cuda_device():
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(SRC), env.get("PYTHONPATH")]))
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mobile_llm_bench",
+            "run",
+            "--model",
+            "Qwen/Qwen2.5-0.5B",
+            "--precision",
+            "4bit",
+            "--dry-run",
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+        env=env,
+        timeout=600,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "results/Qwen/Qwen2.5-0.5B/4bit" in result.stdout
+    assert "leaderboard_math_hard" in result.stdout
