@@ -1,0 +1,6 @@
+"""`python -m mobile_llm_bench`."""
+
+from mobile_llm_bench.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

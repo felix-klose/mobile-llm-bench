@@ -13,9 +13,11 @@ plugin that runs HuggingFace models at 4- and 8-bit precision from the legacy `l
 uv sync
 ```
 
-`pyproject.toml` is the run environment rather than a library: it pins the harness to a commit
-(model plugin support is not on PyPI yet), the plugin itself as an editable path dependency,
-transformers 5, and the bitsandbytes floor transformers enforces.
+`pyproject.toml` pins the run environment: the harness to a commit (model plugin support is not on
+PyPI yet), the plugin itself as an editable path dependency, transformers 5, the bitsandbytes floor
+transformers enforces, and the leaderboard taskgroup's own `math`, `ifeval` and `sentencepiece`
+dependencies — without them `leaderboard_math_hard`, `leaderboard_ifeval` and
+`leaderboard_mmlu_pro` cannot score.
 
 `torch` resolves to a CUDA build by default, which is what a benchmark host needs. To run the tests
 on a machine without a GPU, install CPU wheels first:
@@ -32,3 +34,67 @@ With plain pip, install the plugin first — it is unpublished, and pip cannot r
 pip install -e plugins/lm-eval-bnb
 pip install -e .
 ```
+
+## Benchmark runs
+
+`src/mobile_llm_bench/` orchestrates a **benchmark run**: the `leaderboard` taskgroup evaluated one
+evaluation unit at a time, each in a process of its own, over one shared response cache, followed by an
+aggregate step that reports the harness's own scores. Plan a run before committing hours to it:
+
+```bash
+python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit --dry-run
+```
+
+`--dry-run` prints the results directory, the model args the `hf-bnb` runner will receive and the
+evaluation units, without a CUDA device, a weight load or a dataset download. The unit list is read
+from the installed harness's own `leaderboard` group, so it cannot drift from what will be run.
+
+Without `--dry-run` the run evaluates every unit, each in a process of its own, one
+`simple_evaluate(tasks=[unit])` call per process, all sharing the response cache in
+`<results-dir>/responses_rank0.db`. A finished unit leaves `<unit>.json`, `<unit>.samples.jsonl` and
+`<unit>.log`; `run.json` records what filled the directory. A unit that cannot be evaluated stops
+the run with a non-zero exit code, naming the unit, its log and the command that re-runs it by hand.
+Before it stops, the run retries the dead unit as the units it is made of, each in a process of its
+own: the harness's own group members, recursively, down to the individual tasks. So one oversized
+unit costs only that unit's work, and the dead unit's own `<unit>.json` is never written — a failed
+attempt drops whatever an earlier one left, so the directory holds no score no process of this run
+produced. A task that fails in turn stops the run, naming that task.
+Interrupting a run keeps the cache, so the responses already answered are not paid for twice.
+Re-running the same command resumes: a unit whose `<unit>.json` is already there is skipped, so an
+interrupted or extended run pays only for what it has not got.
+
+The response cache carries no identity of the model that filled it, so `run.json` is compared before
+any inference: a directory that recorded a different model, revision, precision label or set of
+model arguments is refused, naming the field that differs. `--force` accepts the mismatch and
+evaluates every planned unit again; the new `run.json` is written once every unit has been replaced,
+so a forced run that dies half way is still refused by the next invocation.
+
+Once every unit has finished, the run closes with the aggregate step: one process that evaluates the
+whole `leaderboard` group again, over the same response cache. Every request it issues was already
+answered by a unit, so it costs a weight load and no generation. It writes `leaderboard.json`, which
+carries the harness's own `results` — the per-task scores — beside its `groups`: the weighted means
+and pooled standard errors it pools across the group's members. The file is replaced on every pass,
+never appended to, so running the step again reports the same numbers. It can also be run on its own
+against a directory a run already filled:
+
+```bash
+python -m mobile_llm_bench aggregate --model Qwen/Qwen2.5-0.5B --precision 4bit
+```
+
+A run narrowed to some of the taskgroup's units with `--tasks` has no aggregate step, and the step
+refuses such a directory when it is run on its own: `run.json` records which units a directory
+covers, and scoring the group as a whole would generate the responses of the units it left out. A
+`--tasks` run that names every unit is the whole taskgroup again, and ends with the step.
+
+```bash
+python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit
+```
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+The suite plans real runs against the installed harness, so it needs the environment above; it needs
+no GPU.
