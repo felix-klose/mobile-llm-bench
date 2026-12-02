@@ -23,7 +23,8 @@ _Avoid_: experiment, job, test
 **Evaluation unit**:
 One member of a **benchmark run**'s taskgroup, evaluated by a process of its own so that a long
 run can resume and survive a crash. A unit whose process dies is retried as the smaller
-**evaluation units** it is made of, which the harness's own group members name.
+**evaluation units** it is made of — its children, named by the harness's own group members — down
+to the individual tasks.
 _Avoid_: shard, chunk, sub-run, subtask
 
 **Aggregate step**:

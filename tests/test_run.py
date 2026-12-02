@@ -561,3 +561,24 @@ def test_a_child_that_already_finished_is_not_evaluated_again(
         "leaderboard_gpqa",
         "leaderboard_gpqa",
     ]
+
+
+def test_a_unit_that_fails_loses_the_result_an_earlier_attempt_left(
+    stub_child, children_of, tmp_path, monkeypatch
+):
+    children_of["leaderboard_bbh"] = ("leaderboard_bbh_a", "leaderboard_bbh_b")
+    monkeypatch.setenv("STUB_FAIL", "leaderboard_bbh,leaderboard_bbh_a")
+    plan = a_plan(tmp_path)
+    plan.results_dir.mkdir(parents=True)
+    # What a forced rerun finds already in the directory: scores no process of this attempt wrote.
+    for unit in ("leaderboard_bbh", "leaderboard_bbh_a"):
+        (plan.results_dir / f"{unit}.json").write_text('{"results": {}}', encoding="utf-8")
+        (plan.results_dir / f"{unit}.samples.jsonl").write_text("", encoding="utf-8")
+
+    outcome = run_benchmark(plan, child_command=stub_child.build, force=True)
+
+    assert outcome.failure is not None
+    assert outcome.failure.unit == "leaderboard_bbh_a"
+    for unit in ("leaderboard_bbh", "leaderboard_bbh_a"):
+        assert not (plan.results_dir / f"{unit}.json").exists()
+        assert not (plan.results_dir / f"{unit}.samples.jsonl").exists()

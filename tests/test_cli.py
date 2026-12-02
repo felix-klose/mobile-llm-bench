@@ -112,8 +112,9 @@ def test_a_run_without_dry_run_evaluates_the_planned_units(tmp_path, capsys, mon
 def test_a_unit_that_cannot_be_evaluated_fails_the_run_and_names_the_task_it_got_down_to(
     tmp_path, capsys
 ):
-    """A real child, which cannot load this model: the unit is retried as its parts, all of which
-    fail in turn, and the run reports the task recursion reached rather than a score."""
+    """A real child, which cannot load this model: the unit is retried as the units it is made of,
+    all of which fail in turn, and the run reports the task recursion reached rather than a
+    score."""
     exit_code = main(
         [
             "run",

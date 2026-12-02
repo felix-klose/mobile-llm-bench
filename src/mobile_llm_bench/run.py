@@ -218,8 +218,8 @@ def run_benchmark(
     )
     failure = None
     for position, unit in enumerate(plan.units, start=1):
-        evaluator.progress = f"[{position}/{len(plan.units)}] "
-        failure = evaluator.evaluate(unit)
+        progress = f"[{position}/{len(plan.units)}] "
+        failure = evaluator.evaluate(unit, progress)
         if failure is not None:
             break
     if failure is None and claim_later:
@@ -254,23 +254,25 @@ class _Evaluator:
         self.force = force
         self.report = report
         self.environment = environment
-        # The line prefix of the unit of the plan this is part of, so a retry says where it belongs.
-        self.progress = ""
         self.completed: list[str] = []
         self.skipped: list[str] = []
 
-    def evaluate(self, unit: str, depth: int = 0) -> UnitFailure | None:
+    def evaluate(self, unit: str, progress: str, depth: int = 0) -> UnitFailure | None:
+        """Evaluate one unit, or the units it is made of; `progress` is the line's prefix."""
         files = unit_files(self.plan.results_dir, unit)
         if not self.force and is_finished(files):
             self.skipped.append(unit)
-            self._say(depth, f"{unit} (already evaluated, skipped)")
+            self._emit(progress, depth, f"{unit} (already evaluated, skipped)")
             return None
-        self._say(depth, unit)
+        self._emit(progress, depth, unit)
         command = self.child_command(self.plan, unit)
         exit_code = self._spawn(command, files.log)
         if exit_code == 0 and is_finished(files):
             self.completed.append(unit)
             return None
+        # Whatever the directory held for this unit belongs to an earlier attempt, and this one
+        # produced no score: nothing may stay behind that a rerun would take for finished.
+        _forget_scores(files)
         children = self.children_of(unit)
         if not children:
             return UnitFailure(
@@ -278,9 +280,11 @@ class _Evaluator:
             )
         # The unit is a group: its children are smaller, and the cache keeps whatever the dead
         # process answered, so retrying them costs only what it did not get through.
-        self._say(depth, f"{unit} did not finish; retrying it as {_units(len(children))}")
+        self._emit(
+            progress, depth, f"{unit} did not finish; retrying it as {_units_phrase(len(children))}"
+        )
         for child in children:
-            failure = self.evaluate(child, depth + 1)
+            failure = self.evaluate(child, progress, depth + 1)
             if failure is not None:
                 return failure
         return None
@@ -293,14 +297,14 @@ class _Evaluator:
                 command,
                 stdout=output,
                 stderr=subprocess.STDOUT,
-                env=dict(self.environment),
+                env=self.environment,
                 check=False,
             )
         return child.returncode
 
-    def _say(self, depth: int, line: str) -> None:
+    def _emit(self, progress: str, depth: int, line: str) -> None:
         if self.report is not None:
-            self.report(f"{self.progress}{'  ' * depth}{line}")
+            self.report(f"{progress}{'  ' * depth}{line}")
 
 
 def build_child_command(plan: Plan, unit: str) -> list[str]:
@@ -335,6 +339,12 @@ def child_environment() -> dict[str, str]:
 def cache_prefix(results_dir: Path) -> Path:
     """What the harness is handed as `use_cache`, which it opens as `<prefix>_rank<rank>.db`."""
     return Path(results_dir) / CACHE_PREFIX
+
+
+def _forget_scores(files: UnitFiles) -> None:
+    """Drop the scores a unit left behind, so a failed attempt cannot pass for a finished one."""
+    for path in (files.results, files.samples):
+        path.unlink(missing_ok=True)
 
 
 def is_finished(files: UnitFiles) -> bool:
@@ -400,7 +410,7 @@ def write_unit_results(results: Mapping[str, Any], results_dir: Path, unit: str)
     return files
 
 
-def _units(count: int) -> str:
+def _units_phrase(count: int) -> str:
     """How a number of units reads in a report line."""
     return f"{count} evaluation {'unit' if count == 1 else 'units'}"
 
