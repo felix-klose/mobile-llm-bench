@@ -28,6 +28,13 @@ def evaluate_over_cache(
 ) -> Mapping[str, Any]:
     """One `simple_evaluate` call over the run's response cache, in the child process that makes it."""
     from lm_eval import simple_evaluate
+    from lm_eval.utils import setup_logging
+
+    # The harness's own entry point configures its logging, and a child that calls it directly has
+    # to as well: unconfigured, every record below WARNING is dropped and the child log holds little
+    # more than progress bars. The level stays the harness's own default; `LMEVAL_LOG_LEVEL`
+    # overrides it, and the child inherits the parent's environment.
+    setup_logging()
 
     results = simple_evaluate(
         model=RUNNER,

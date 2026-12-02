@@ -228,6 +228,92 @@ def test_the_cli_forces_the_run_only_when_asked(tmp_path, monkeypatch):
     assert [kwargs.get("force") for kwargs in seen] == [False, True]
 
 
+def test_verbose_shows_what_children_say_and_only_when_asked(tmp_path, capsys, monkeypatch):
+    seen = []
+
+    def fake_run(plan, **kwargs):
+        seen.append(kwargs.get("echo"))
+        return RunOutcome(completed=(), failure=None)
+
+    monkeypatch.setattr("mobile_llm_bench.cli.run_benchmark", fake_run)
+    base = [
+        "run",
+        "--model",
+        "Qwen/Qwen2.5-0.5B",
+        "--precision",
+        "4bit",
+        "--results-root",
+        str(tmp_path),
+    ]
+
+    assert main(base) == 0
+    assert seen == [None], "a plain run says nothing but its own report"
+
+    assert main([*base, "-v"]) == 0
+    echo = seen[1]
+    assert echo is not None
+    started = capsys.readouterr()
+    # Watching says nothing until a child speaks, which a run that has nothing to do never does.
+    assert "verbose: echoing what each child says, on stderr" in started.out
+    echo("\r 50%|#####     | 1/3\n")
+    err = capsys.readouterr().err
+
+    assert " 50%|#####     | 1/3" in err
+    assert "\r" not in err, "a console that cannot redraw gets lines, not carriage returns"
+
+
+def test_the_aggregate_command_shows_what_its_child_says_only_when_asked(
+    tmp_path, capsys, monkeypatch
+):
+    seen = []
+
+    def fake_aggregate(plan, **kwargs):
+        seen.append(kwargs.get("echo"))
+        return AggregateOutcome(
+            files=aggregate_files(plan.results_dir, "leaderboard"), failure=None
+        )
+
+    monkeypatch.setattr("mobile_llm_bench.cli.run_aggregate", fake_aggregate)
+    base = [
+        "aggregate",
+        "--model",
+        "Qwen/Qwen2.5-0.5B",
+        "--precision",
+        "4bit",
+        "--results-root",
+        str(tmp_path),
+    ]
+
+    assert main(base) == 0
+    assert main([*base, "--verbose"]) == 0
+
+    assert seen[0] is None
+    assert seen[1] is not None
+
+
+def test_an_interrupted_run_exits_130_and_says_where_what_it_got_is(tmp_path, capsys, monkeypatch):
+    def interrupted(plan, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("mobile_llm_bench.cli.run_benchmark", interrupted)
+
+    exit_code = main(
+        [
+            "run",
+            "--model",
+            "Qwen/Qwen2.5-0.5B",
+            "--precision",
+            "4bit",
+            "--results-root",
+            str(tmp_path),
+        ]
+    )
+    err = capsys.readouterr().err
+
+    assert exit_code == 130
+    assert "keeps what was answered" in err
+
+
 def test_a_run_with_nothing_left_to_evaluate_succeeds(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(
         "mobile_llm_bench.cli.run_benchmark",
