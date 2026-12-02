@@ -10,8 +10,8 @@ from fakes import fake_aggregate_results, fake_results
 from mobile_llm_bench import unit
 from mobile_llm_bench.plan import LEADERBOARD_GROUP, build_plan, harness_identity
 from mobile_llm_bench.run import (
-    AggregateFailure,
     FingerprintMismatch,
+    IncompleteTaskgroup,
     build_aggregate_command,
     build_child_command,
     cache_prefix,
@@ -87,7 +87,7 @@ def test_the_aggregate_file_carries_the_group_scores_the_harness_reported(tmp_pa
 def test_the_aggregate_file_is_never_one_of_the_units_results_files(tmp_path):
     plan = a_plan(tmp_path)
 
-    files = write_aggregate_results(fake_aggregate_results(), plan.results_dir, plan.group)
+    files = write_aggregate_results(fake_aggregate_results(), plan.results_dir, plan.taskgroup)
 
     unit_results = {unit_files(plan.results_dir, name).results for name in plan.units}
     unit_logs = {unit_files(plan.results_dir, name).log for name in plan.units}
@@ -273,6 +273,27 @@ def test_a_failed_unit_fails_the_run_and_names_itself(stub_child, tmp_path, monk
     assert not (plan.results_dir / "leaderboard_bbh.json").exists()
     assert outcome.completed == ()
     assert [event[1] for event in stub_events(stub_child)] == ["leaderboard_bbh"]
+
+
+def test_the_fingerprint_records_the_units_the_directory_covers(tmp_path):
+    plan = a_plan(tmp_path, tasks=("leaderboard_bbh",))
+
+    record = json.loads(write_fingerprint(plan, plan.results_dir).read_text())
+
+    assert record["units"] == ["leaderboard_bbh"]
+
+
+def test_a_later_run_wider_than_the_recorded_one_is_not_refused(stub_child, tmp_path):
+    # Extending a narrowed directory into the whole taskgroup is what an interrupted run does, so
+    # the units a directory covers are recorded but not gated.
+    run_benchmark(a_plan(tmp_path, tasks=("leaderboard_bbh",)), child_command=stub_child.build)
+    plan = a_plan(tmp_path)
+
+    outcome = run_benchmark(plan, child_command=stub_child.build)
+
+    assert outcome.completed == ("leaderboard_gpqa",)
+    assert outcome.skipped == ("leaderboard_bbh",)
+    assert json.loads((plan.results_dir / "run.json").read_text())["units"] == list(plan.units)
 
 
 def test_the_fingerprint_is_recorded_before_the_first_unit(stub_child, tmp_path, monkeypatch):
@@ -635,26 +656,26 @@ AGGREGATE_STUB = """\
 import json, os, sys
 
 args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
-group, results = args["--group"], args["--results-dir"]
+taskgroup, results = args["--taskgroup"], args["--results-dir"]
 trace = os.environ.get("STUB_AGGREGATE_TRACE")
 if trace:
     with open(trace, "a", encoding="utf-8") as written:
-        written.write(f"start {group} {os.getpid()}\\n")
-print(f"scoring {group} again")
+        written.write(f"start {taskgroup} {os.getpid()}\\n")
+print(f"scoring {taskgroup} again")
 if os.environ.get("STUB_AGGREGATE_FAIL"):
-    sys.stderr.write(f"{group} ran out of memory\\n")
+    sys.stderr.write(f"{taskgroup} ran out of memory\\n")
     sys.exit(137)
-with open(os.path.join(results, group + ".json"), "w", encoding="utf-8") as written:
-    json.dump({"results": {}, "groups": {group: {"acc,none": 0.5}}}, written)
+with open(os.path.join(results, taskgroup + ".json"), "w", encoding="utf-8") as written:
+    json.dump({"results": {}, "groups": {taskgroup: {"acc,none": 0.5}}}, written)
 """
 
 
-def _stub_aggregate_command(script, plan):
+def _stub_aggregate_command(script, plan, taskgroup):
     return [
         sys.executable,
         str(script),
-        "--group",
-        plan.group,
+        "--taskgroup",
+        taskgroup,
         "--model-args",
         json.dumps(dict(plan.model_args), sort_keys=True),
         "--results-dir",
@@ -669,7 +690,7 @@ def aggregate_step(tmp_path, monkeypatch):
     script.write_text(AGGREGATE_STUB)
     monkeypatch.setattr(
         "mobile_llm_bench.run.build_aggregate_command",
-        lambda plan: _stub_aggregate_command(script, plan),
+        lambda plan, taskgroup: _stub_aggregate_command(script, plan, taskgroup),
     )
     return script
 
@@ -680,10 +701,20 @@ def aggregate_child(aggregate_step, tmp_path, monkeypatch):
     trace = tmp_path / "aggregate_trace.txt"
     monkeypatch.setenv("STUB_AGGREGATE_TRACE", str(trace))
     return SimpleNamespace(
-        build=lambda plan: _stub_aggregate_command(aggregate_step, plan),
+        build=lambda plan, taskgroup: _stub_aggregate_command(aggregate_step, plan, taskgroup),
         trace=trace,
         script=aggregate_step,
     )
+
+
+def a_recorded(plan):
+    """A plan whose directory already holds the record a run leaves for it.
+
+    That is what the aggregate step finds: it reports on a directory a run filled, and refuses one
+    that nothing describes.
+    """
+    write_fingerprint(plan, plan.results_dir)
+    return plan
 
 
 def aggregate_events(aggregate_child):
@@ -693,10 +724,10 @@ def aggregate_events(aggregate_child):
 def test_the_aggregate_command_names_the_group_and_the_parents_model_args(tmp_path):
     plan = a_plan(tmp_path, model_args={"dtype": "bfloat16"})
 
-    command = build_aggregate_command(plan)
+    command = build_aggregate_command(plan, LEADERBOARD_GROUP)
 
     assert command[:3] == [sys.executable, "-m", "mobile_llm_bench.aggregate"]
-    assert command[command.index("--group") + 1] == LEADERBOARD_GROUP
+    assert command[command.index("--taskgroup") + 1] == LEADERBOARD_GROUP
     assert json.loads(command[command.index("--model-args") + 1]) == {
         "pretrained": "Qwen/Qwen2.5-0.5B",
         "load_in_4bit": "true",
@@ -708,7 +739,7 @@ def test_the_aggregate_command_names_the_group_and_the_parents_model_args(tmp_pa
 def test_the_aggregate_step_scores_the_group_in_a_process_of_its_own(aggregate_child, tmp_path):
     plan = a_plan(tmp_path)
 
-    outcome = run_aggregate(plan, aggregate_command=aggregate_child.build)
+    outcome = run_aggregate(a_recorded(plan), aggregate_command=aggregate_child.build)
 
     assert outcome.failure is None
     assert outcome.files.results == plan.results_dir / "leaderboard.json"
@@ -723,9 +754,8 @@ def test_the_aggregate_step_names_itself_when_its_child_dies(
     monkeypatch.setenv("STUB_AGGREGATE_FAIL", "1")
     plan = a_plan(tmp_path)
 
-    outcome = run_aggregate(plan, aggregate_command=aggregate_child.build)
+    outcome = run_aggregate(a_recorded(plan), aggregate_command=aggregate_child.build)
 
-    assert isinstance(outcome.failure, AggregateFailure)
     assert outcome.failure.exit_code == 137
     assert (
         "the aggregate step for leaderboard failed with exit code 137"
@@ -741,18 +771,18 @@ def test_the_aggregate_step_leaves_no_earlier_pass_behind_when_its_child_dies(
 ):
     monkeypatch.setenv("STUB_AGGREGATE_FAIL", "1")
     plan = a_plan(tmp_path)
-    earlier = write_aggregate_results(fake_aggregate_results(), plan.results_dir, plan.group)
+    earlier = write_aggregate_results(fake_aggregate_results(), plan.results_dir, plan.taskgroup)
 
-    run_aggregate(plan, aggregate_command=aggregate_child.build)
+    run_aggregate(a_recorded(plan), aggregate_command=aggregate_child.build)
 
     assert not earlier.results.exists(), "a dead pass must not leave its numbers for a later one"
 
 
 def test_the_aggregate_step_fails_when_its_child_leaves_no_scores(aggregate_child, tmp_path):
-    plan = a_plan(tmp_path)
+    plan = a_recorded(a_plan(tmp_path))
 
     outcome = run_aggregate(
-        plan, aggregate_command=lambda plan: [sys.executable, "-c", "pass"]
+        plan, aggregate_command=lambda plan, taskgroup: [sys.executable, "-c", "pass"]
     )
 
     assert outcome.failure.exit_code is None
@@ -774,11 +804,32 @@ def test_the_aggregate_step_refuses_a_directory_that_recorded_another_run(
     assert not aggregate_child.trace.exists(), "nothing may be scored before the refusal"
 
 
+def test_the_aggregate_step_refuses_a_directory_a_narrowed_run_filled(aggregate_child, tmp_path):
+    # The directory holds one unit of the taskgroup: scoring the group as a whole would generate
+    # the other five units' responses instead of reading answers.
+    a_recorded(a_plan(tmp_path, tasks=("leaderboard_bbh",)))
+
+    with pytest.raises(IncompleteTaskgroup) as excinfo:
+        run_aggregate(a_plan(tmp_path), aggregate_command=aggregate_child.build)
+
+    assert "does not hold the whole leaderboard taskgroup" in excinfo.value.describe()
+    assert "leaderboard_bbh" in excinfo.value.describe()
+    assert not aggregate_child.trace.exists(), "nothing may be scored before the refusal"
+
+
+def test_the_aggregate_step_refuses_a_directory_no_run_has_filled(aggregate_child, tmp_path):
+    with pytest.raises(IncompleteTaskgroup) as excinfo:
+        run_aggregate(a_plan(tmp_path), aggregate_command=aggregate_child.build)
+
+    assert "no run has recorded what filled it" in excinfo.value.describe()
+    assert not aggregate_child.trace.exists()
+
+
 def test_the_aggregate_step_refuses_a_plan_narrowed_to_some_units(aggregate_child, tmp_path):
     plan = a_plan(tmp_path, tasks=("leaderboard_bbh",))
 
     with pytest.raises(ValueError, match="--tasks"):
-        run_aggregate(plan, aggregate_command=aggregate_child.build)
+        run_aggregate(a_recorded(plan), aggregate_command=aggregate_child.build)
 
     assert not aggregate_child.trace.exists()
 
@@ -855,6 +906,5 @@ def test_an_aggregate_step_that_dies_fails_the_run_after_every_unit_finished(
     )
 
     assert outcome.completed == plan.units
-    assert isinstance(outcome.failure, AggregateFailure)
     assert "ran out of memory" in outcome.failure.log.read_text()
     assert not (plan.results_dir / "leaderboard.json").exists()

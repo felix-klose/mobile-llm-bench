@@ -49,9 +49,9 @@ class Plan:
     results_dir: Path
     units: tuple[str, ...]
     # The taskgroup whose aggregate scores this run reports, or `None` when the run was narrowed to
-    # some of its units: a group that was never evaluated as a whole would have to generate the
+    # some of its units: a taskgroup that was never evaluated as a whole would have to generate the
     # responses of the units left out.
-    group: str | None
+    taskgroup: str | None
     harness: HarnessIdentity
 
 
@@ -179,7 +179,7 @@ def build_plan(
         model_args=resolve_model_args(model, precision, model_args),
         results_dir=results_dir(results_root, model, precision),
         units=units,
-        group=LEADERBOARD_GROUP if units == taskgroup_units else None,
+        taskgroup=LEADERBOARD_GROUP if units == taskgroup_units else None,
         harness=harness_identity(),
     )
 

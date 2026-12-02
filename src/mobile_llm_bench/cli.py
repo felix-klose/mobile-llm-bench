@@ -10,9 +10,9 @@ from collections.abc import Sequence
 from mobile_llm_bench import plan as planning
 from mobile_llm_bench.plan import PRECISION_FLAGS, Plan
 from mobile_llm_bench.run import (
-    AggregateFailure,
+    Failure,
     FingerprintMismatch,
-    UnitFailure,
+    IncompleteTaskgroup,
     run_aggregate,
     run_benchmark,
 )
@@ -36,6 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="score a benchmark run's whole taskgroup again from its response cache",
     )
     _add_plan_arguments(aggregate)
+    # The aggregate step covers the whole taskgroup, so there is nothing to narrow it to.
+    aggregate.set_defaults(tasks=None)
     return parser
 
 
@@ -90,49 +92,35 @@ def _add_run_arguments(run: argparse.ArgumentParser) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "aggregate":
-        return _aggregate(args)
-    return _run(args)
-
-
-def _planned(args: argparse.Namespace) -> Plan:
-    return planning.build_plan(
-        args.model,
-        args.precision,
-        results_root=args.results_root,
-        model_args=planning.parse_model_args(args.model_args),
-        tasks=getattr(args, "tasks", None),
-    )
-
-
-def _run(args: argparse.Namespace) -> int:
     try:
-        plan = _planned(args)
+        plan = planning.build_plan(
+            args.model,
+            args.precision,
+            results_root=args.results_root,
+            model_args=planning.parse_model_args(args.model_args),
+            tasks=args.tasks,
+        )
     except (KeyError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    if args.command == "aggregate":
+        return _aggregate(plan)
     if args.dry_run:
         print(render_plan(plan))
         return 0
     return _execute(plan, force=args.force)
 
 
-def _aggregate(args: argparse.Namespace) -> int:
+def _aggregate(plan: Plan) -> int:
     try:
-        plan = _planned(args)
-    except (KeyError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
-    try:
-        outcome = run_aggregate(plan, report=lambda line: print(line, flush=True))
-    except FingerprintMismatch as refusal:
+        outcome = run_aggregate(plan, report=_report)
+    except (FingerprintMismatch, IncompleteTaskgroup) as refusal:
+        # The directory is not one this step can report on; nothing has been scored.
         print(f"error: {refusal.describe()}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print(f"\ninterrupted; {plan.results_dir} keeps what was answered", file=sys.stderr)
-        return 130
+        return _interrupted(plan)
     if outcome.failure is not None:
         return _report_failure(outcome.failure)
     print(f"group scores in {outcome.files.results}")
@@ -141,15 +129,13 @@ def _aggregate(args: argparse.Namespace) -> int:
 
 def _execute(plan: Plan, *, force: bool) -> int:
     try:
-        outcome = run_benchmark(plan, force=force, report=lambda line: print(line, flush=True))
+        outcome = run_benchmark(plan, force=force, report=_report)
     except FingerprintMismatch as refusal:
         # Nothing has been evaluated: the directory belongs to a different configuration.
         print(f"error: {refusal.describe()}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        # The response cache keeps every request answered so far; saying so is the useful part.
-        print(f"\ninterrupted; {plan.results_dir} keeps what was answered", file=sys.stderr)
-        return 130
+        return _interrupted(plan)
     failure = outcome.failure
     if failure is not None:
         return _report_failure(failure)
@@ -170,7 +156,17 @@ def _execute(plan: Plan, *, force: bool) -> int:
     return 0
 
 
-def _report_failure(failure: UnitFailure | AggregateFailure) -> int:
+def _report(line: str) -> None:
+    print(line, flush=True)
+
+
+def _interrupted(plan: Plan) -> int:
+    # The response cache keeps every request answered so far; saying so is the useful part.
+    print(f"\ninterrupted; {plan.results_dir} keeps what was answered", file=sys.stderr)
+    return 130
+
+
+def _report_failure(failure: Failure) -> int:
     print(f"error: {failure.describe()}", file=sys.stderr)
     print(f"rerun it with: {shlex.join(failure.command)}", file=sys.stderr)
     return 1
@@ -198,6 +194,6 @@ def render_plan(plan: Plan) -> str:
 
 
 def _aggregate_line(plan: Plan) -> str:
-    if plan.group is None:
+    if plan.taskgroup is None:
         return "none (--tasks narrowed this run to some of the taskgroup's units)"
-    return f"{plan.group} (the whole taskgroup, scored again from the response cache)"
+    return f"{plan.taskgroup} (the whole taskgroup, scored again from the response cache)"

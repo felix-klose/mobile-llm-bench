@@ -303,7 +303,7 @@ def test_an_aggregate_step_that_dies_fails_the_run(tmp_path, capsys, monkeypatch
         return RunOutcome(
             completed=plan.units,
             failure=AggregateFailure(
-                group="leaderboard",
+                taskgroup="leaderboard",
                 log=plan.results_dir / "leaderboard.log",
                 exit_code=137,
                 command=["python", "-m", "mobile_llm_bench.aggregate"],
@@ -334,7 +334,7 @@ def test_the_aggregate_command_writes_the_group_scores_for_a_run(tmp_path, capsy
     written = []
 
     def fake_aggregate(plan, **kwargs):
-        files = aggregate_files(plan.results_dir, plan.group)
+        files = aggregate_files(plan.results_dir, plan.taskgroup)
         written.append(files.results)
         return AggregateOutcome(files=files, failure=None)
 
@@ -382,17 +382,47 @@ def test_the_aggregate_command_refuses_a_directory_that_recorded_another_run(tmp
     assert not (plan.results_dir / "leaderboard.log").exists()
 
 
-def test_the_aggregate_command_fails_loudly_when_the_group_cannot_be_scored(tmp_path, capsys):
-    """A real child, which cannot load this model: no scores, and a command to run it by hand."""
+def test_the_aggregate_command_refuses_a_directory_a_narrowed_run_filled(tmp_path, capsys):
+    plan = build_plan(
+        "Qwen/Qwen2.5-0.5B", "4bit", results_root=tmp_path, tasks=("leaderboard_bbh",)
+    )
+    write_fingerprint(plan, plan.results_dir)
+
     exit_code = main(
         [
             "aggregate",
             "--model",
-            str(tmp_path / "no-such-model"),
+            "Qwen/Qwen2.5-0.5B",
             "--precision",
             "4bit",
             "--results-root",
-            str(tmp_path / "results"),
+            str(tmp_path),
+        ]
+    )
+    err = capsys.readouterr().err
+
+    assert exit_code != 0
+    assert "does not hold the whole leaderboard taskgroup" in err
+    assert "leaderboard_bbh" in err
+    assert not (plan.results_dir / "leaderboard.json").exists()
+    assert not (plan.results_dir / "leaderboard.log").exists()
+
+
+def test_the_aggregate_command_fails_loudly_when_the_group_cannot_be_scored(tmp_path, capsys):
+    """A real child, which cannot load this model: no scores, and a command to run it by hand."""
+    model, root = str(tmp_path / "no-such-model"), tmp_path / "results"
+    plan = build_plan(model, "4bit", results_root=root)
+    write_fingerprint(plan, plan.results_dir)
+
+    exit_code = main(
+        [
+            "aggregate",
+            "--model",
+            model,
+            "--precision",
+            "4bit",
+            "--results-root",
+            str(root),
         ]
     )
     err = capsys.readouterr().err
@@ -400,6 +430,6 @@ def test_the_aggregate_command_fails_loudly_when_the_group_cannot_be_scored(tmp_
     assert exit_code != 0
     assert "the aggregate step for leaderboard" in err
     assert "mobile_llm_bench.aggregate" in err
-    [log] = list((tmp_path / "results").rglob("leaderboard.log"))
+    [log] = list(root.rglob("leaderboard.log"))
     assert log.read_text(), "the child's output has to be kept somewhere"
-    assert not list((tmp_path / "results").rglob("leaderboard.json"))
+    assert not list(root.rglob("leaderboard.json"))

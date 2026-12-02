@@ -33,7 +33,7 @@ request it issues was already answered by a unit. Scores come from the harness, 
 | 5 | The aggregate step constructs the model normally, so it pays the weight load but performs no inference | Faithful and simple; the load is minutes against hours. A cache-only runner is a later optimisation, not this spec. |
 | 6 | **No guard** on the aggregate step | Accepted by the maintainer: as long as every unit finishes, aggregate correctness follows. |
 | 7 | Layout: the model id's slashes become directories; the precision label is the last segment | Mirrors the hub, cannot collide the way a flattened `__` id can. |
-| 8 | Resume skips a unit only when its result file exists **and** `run.json` matches the current model id, revision, precision label and resolved model args; a mismatch refuses to write unless `--force` | The response cache carries no model identity, so this is the only loud failure available for a mixed directory. Revision lives in the fingerprint, not the path. |
+| 8 | Resume skips a unit only when its result file exists **and** `run.json` matches the current model id, revision, precision label and resolved model args; a mismatch refuses to write unless `--force`. The record also names the units the directory covers, which is what the aggregate step checks before scoring a taskgroup whole | The response cache carries no model identity, so this is the only loud failure available for a mixed directory. Revision lives in the fingerprint, not the path. Units are recorded but not gated, so a run may widen a directory it previously narrowed. |
 | 9 | Flat, deterministic, overwritten filenames inside the model/precision directory | Makes resume an existence check; the cache, not old JSON, is the artifact worth keeping. |
 | 10 | `--model` (hub id or local path) and `--precision {4bit,8bit}` are the only first-class flags; every other runner knob (`dtype`, `batch_size`, `device`, `trust_remote_code`, `apply_chat_template`, `gen_kwargs`, the `bnb_4bit_*` knobs) passes through `--model-args key=value,…` and is recorded in `run.json` | The plugin owns quantization defaults; a passthrough avoids duplicating its documentation. |
 | 11 | Code lives in `src/mobile_llm_bench/` with a thin CLI over importable functions | `pyproject.toml` already reserves that path. |
@@ -65,7 +65,7 @@ results/
 └── Qwen/
     └── Qwen2.5-0.5B/
         └── 4bit/
-            ├── run.json                        fingerprint: model, revision, precision, model_args, harness hash
+            ├── run.json                        fingerprint: model, revision, precision, model_args, units covered, harness hash
             ├── responses_rank0.db              the response cache (harness-named)
             ├── leaderboard_bbh.json            EvalResults for one unit
             ├── leaderboard_bbh.samples.jsonl   per-sample scores for that unit

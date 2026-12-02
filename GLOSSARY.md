@@ -38,10 +38,13 @@ carries no identity of the **target model** or precision that filled it.
 _Avoid_: results cache, sample store
 
 **Fingerprint**:
-The record a results directory keeps of the **target model**, its revision, the **precision label**
-and the resolved model arguments its numbers belong to, since the **response cache** carries no
-identity of its own. A directory whose **fingerprint** differs from the current invocation is
-refused before any inference, unless the user forces it.
+The record a results directory keeps of the **target model**, its revision, the **precision label**,
+the resolved model arguments and the **evaluation units** its numbers cover, since the **response
+cache** carries no identity of its own. A **fingerprint** that differs from the current invocation
+in the model, its revision, the precision label or the arguments is refused before any inference,
+unless the user forces it. The units are recorded rather than gated: a run may widen a directory
+that covered part of a taskgroup, and the **aggregate step** is what refuses to score a taskgroup a
+directory holds only part of.
 _Avoid_: metadata, manifest, config, run info
 
 **Precision label**:

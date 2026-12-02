@@ -198,7 +198,7 @@ def test_a_plan_can_narrow_the_run_to_named_units_in_the_groups_order():
 def test_a_plan_of_the_whole_taskgroup_has_an_aggregate_step():
     plan = build_plan("Qwen/Qwen2.5-0.5B", "4bit", results_root="results")
 
-    assert plan.group == LEADERBOARD_GROUP
+    assert plan.taskgroup == LEADERBOARD_GROUP
 
 
 def test_a_plan_narrowed_to_some_units_has_no_aggregate_step():
@@ -206,13 +206,13 @@ def test_a_plan_narrowed_to_some_units_has_no_aggregate_step():
     # unit of this run answered.
     plan = build_plan("Qwen/Qwen2.5-0.5B", "4bit", tasks=("leaderboard_bbh",))
 
-    assert plan.group is None
+    assert plan.taskgroup is None
 
 
 def test_a_plan_naming_every_unit_still_covers_the_whole_taskgroup():
     plan = build_plan("Qwen/Qwen2.5-0.5B", "4bit", tasks=LEADERBOARD_UNITS)
 
-    assert plan.group == LEADERBOARD_GROUP
+    assert plan.taskgroup == LEADERBOARD_GROUP
 
 
 def test_a_plan_rejects_a_unit_the_group_does_not_declare():

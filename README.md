@@ -81,8 +81,10 @@ against a directory a run already filled:
 python -m mobile_llm_bench aggregate --model Qwen/Qwen2.5-0.5B --precision 4bit
 ```
 
-A run narrowed with `--tasks` has no aggregate step: its directory holds some of the taskgroup's
-units, so scoring the group as a whole would generate the responses of the ones it left out.
+A run narrowed to some of the taskgroup's units with `--tasks` has no aggregate step, and the step
+refuses such a directory when it is run on its own: `run.json` records which units a directory
+covers, and scoring the group as a whole would generate the responses of the units it left out. A
+`--tasks` run that names every unit is the whole taskgroup again, and ends with the step.
 
 ```bash
 python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit

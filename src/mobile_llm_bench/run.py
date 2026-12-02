@@ -40,7 +40,7 @@ ChildCommand = Callable[["Plan", str], list[str]]
 UnitChildren = Callable[[str], tuple[str, ...]]
 
 # How to launch the aggregate step's child, for the same reason as `ChildCommand`.
-AggregateCommand = Callable[["Plan"], list[str]]
+AggregateCommand = Callable[["Plan", str], list[str]]
 
 
 # The fingerprint fields a results directory must agree with before a run may add to it, and how a
@@ -63,6 +63,9 @@ class Fingerprint:
     precision: str
     runner: str
     model_args: Mapping[str, str]
+    # Which evaluation units the directory's numbers cover: a run narrowed with `--tasks` fills a
+    # directory with part of the taskgroup, and the aggregate step can only report a whole one.
+    units: tuple[str, ...]
     harness: Mapping[str, Any]
 
     @classmethod
@@ -73,6 +76,7 @@ class Fingerprint:
             precision=plan.precision,
             runner=plan.runner,
             model_args=dict(plan.model_args),
+            units=tuple(plan.units),
             harness={"version": plan.harness.version, "commit": plan.harness.commit},
         )
 
@@ -94,6 +98,7 @@ class Fingerprint:
                 precision=record["precision"],
                 runner=record["runner"],
                 model_args=dict(record["model_args"]),
+                units=tuple(record.get("units") or ()),
                 harness=dict(record["harness"]),
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -109,6 +114,9 @@ class Fingerprint:
 
         The harness identity is recorded but not gated: what a directory's numbers belong to is its
         target model, revision, precision label and model arguments.
+
+        The units a directory covers are recorded but not gated either: a run that was narrowed last
+        time, and now covers the whole taskgroup, extends the directory rather than being refused.
         """
         found = [
             f"{label}: {_value_or_unset(getattr(self, field))}"
@@ -143,6 +151,41 @@ class FingerprintMismatch(RuntimeError):
             "same directory",
         ]
         return "\n".join(lines)
+
+
+class IncompleteTaskgroup(RuntimeError):
+    """A results directory that holds part of a taskgroup an aggregate pass would score whole."""
+
+    def __init__(
+        self,
+        results_dir: Path,
+        taskgroup: str,
+        recorded: Sequence[str],
+        expected: Sequence[str],
+    ) -> None:
+        self.results_dir = Path(results_dir)
+        self.taskgroup = taskgroup
+        self.recorded = tuple(recorded)
+        self.expected = tuple(expected)
+        super().__init__(self.describe())
+
+    def describe(self) -> str:
+        recorded = (
+            "no run has recorded what filled it"
+            if not self.recorded
+            else f"{FINGERPRINT_NAME} records {_units_phrase(len(self.recorded))}: "
+            f"{', '.join(self.recorded)}"
+        )
+        return "\n".join(
+            [
+                f"{self.results_dir} does not hold the whole {self.taskgroup} taskgroup:",
+                f"  {recorded}",
+                (
+                    f"  the aggregate step scores all {_units_phrase(len(self.expected))} "
+                    "again, from the responses the run cached"
+                ),
+            ]
+        )
 
 
 def _value_or_unset(value: Any) -> str:
@@ -190,7 +233,7 @@ class UnitFailure:
 class AggregateFailure:
     """The aggregate step that stopped a run, and where to read why."""
 
-    group: str
+    taskgroup: str
     log: Path
     # `None` when the child exited cleanly but left no aggregate result behind.
     exit_code: int | None
@@ -198,7 +241,7 @@ class AggregateFailure:
     command: list[str]
 
     def describe(self) -> str:
-        return _describe_exit(f"the aggregate step for {self.group}", self.log, self.exit_code)
+        return _describe_exit(f"the aggregate step for {self.taskgroup}", self.log, self.exit_code)
 
 
 @dataclass(frozen=True)
@@ -209,13 +252,16 @@ class AggregateOutcome:
     failure: AggregateFailure | None
 
 
+# What a run can stop at: an evaluation unit, or the closing aggregate pass.
+Failure = UnitFailure | AggregateFailure
+
+
 @dataclass(frozen=True)
 class RunOutcome:
     """What a run got through, what it found already done, and what it did not get to."""
 
     completed: tuple[str, ...]
-    # The step that stopped the run, whether that was a unit or the closing aggregate pass.
-    failure: UnitFailure | AggregateFailure | None
+    failure: Failure | None
     # Units whose result file was already there: a repeated invocation pays nothing for them.
     skipped: tuple[str, ...] = ()
     # The aggregate step's artifact, absent when the run never got that far or had no such step.
@@ -256,7 +302,7 @@ def run_benchmark(
         report=report,
         environment=child_environment(),
     )
-    failure: UnitFailure | AggregateFailure | None = None
+    failure: Failure | None = None
     for position, unit in enumerate(plan.units, start=1):
         progress = f"[{position}/{len(plan.units)}] "
         failure = evaluator.evaluate(unit, progress)
@@ -268,7 +314,7 @@ def run_benchmark(
     # units belong to. Every request it issues was answered by a unit, so it costs a weight load
     # and no generation.
     aggregate = None
-    if failure is None and plan.group is not None:
+    if failure is None and plan.taskgroup is not None:
         aggregate = run_aggregate(plan, aggregate_command=aggregate_command, report=report)
         failure = aggregate.failure
     return RunOutcome(
@@ -290,29 +336,42 @@ def run_aggregate(
     The pass replaces whatever an earlier one left, so running it again reports the same numbers
     rather than accumulating more, and a pass that dies leaves no scores for a later one to read.
     """
-    group = plan.group
-    if group is None:
+    taskgroup = plan.taskgroup
+    if taskgroup is None:
         raise ValueError(
             "a benchmark run narrowed with --tasks has no aggregate step: the taskgroup was never "
             "evaluated as a whole"
         )
     check_fingerprint(plan, plan.results_dir)
+    _check_covers_taskgroup(plan, taskgroup)
     plan.results_dir.mkdir(parents=True, exist_ok=True)
-    files = aggregate_files(plan.results_dir, group)
+    files = aggregate_files(plan.results_dir, taskgroup)
     files.results.unlink(missing_ok=True)
-    command = (aggregate_command or build_aggregate_command)(plan)
+    command = (aggregate_command or build_aggregate_command)(plan, taskgroup)
     if report is not None:
-        report(f"aggregate step: {group}")
+        report(f"aggregate step: {taskgroup}")
     exit_code = _spawn(command, files.log, child_environment())
     if exit_code == 0 and files.results.exists():
         return AggregateOutcome(files=files, failure=None)
     return AggregateOutcome(
         files=files,
         failure=AggregateFailure(
-            group=group, log=files.log, exit_code=exit_code or None, command=command
+            taskgroup=taskgroup, log=files.log, exit_code=exit_code or None, command=command
         ),
     )
 
+
+def _check_covers_taskgroup(plan: Plan, taskgroup: str) -> None:
+    """Refuse to score a taskgroup a directory holds only part of.
+
+    A run narrowed with `--tasks` leaves a directory that describes no aggregate step, and the
+    response cache cannot fill in the units it left out: the pass would generate them for hours
+    instead of reading answers.
+    """
+    recorded = Fingerprint.read(plan.results_dir)
+    covered = () if recorded is None else recorded.units
+    if tuple(covered) != tuple(plan.units):
+        raise IncompleteTaskgroup(plan.results_dir, taskgroup, covered, plan.units)
 
 
 class _Evaluator:
@@ -350,7 +409,9 @@ class _Evaluator:
             return None
         self._emit(progress, depth, unit)
         command = self.child_command(self.plan, unit)
-        exit_code = self._spawn(command, files.log)
+        # One unit at a time, each in a process that has exited before the next one starts:
+        # bitsandbytes VRAM does not come back reliably within one process.
+        exit_code = _spawn(command, files.log, self.environment)
         if exit_code == 0 and is_finished(files):
             self.completed.append(unit)
             return None
@@ -372,11 +433,6 @@ class _Evaluator:
             if failure is not None:
                 return failure
         return None
-
-    def _spawn(self, command: list[str], log: Path) -> int:
-        # One unit at a time, each in a process that has exited before the next one starts:
-        # bitsandbytes VRAM does not come back reliably within one process.
-        return _spawn(command, log, self.environment)
 
     def _emit(self, progress: str, depth: int, line: str) -> None:
         if self.report is not None:
@@ -411,14 +467,14 @@ def build_child_command(plan: Plan, unit: str) -> list[str]:
     ]
 
 
-def build_aggregate_command(plan: Plan) -> list[str]:
+def build_aggregate_command(plan: Plan, taskgroup: str) -> list[str]:
     """The command that scores the whole taskgroup again from the run's response cache."""
     return [
         sys.executable,
         "-m",
         AGGREGATE_MODULE,
-        "--group",
-        str(plan.group),
+        "--taskgroup",
+        taskgroup,
         "--model-args",
         json.dumps(dict(plan.model_args), sort_keys=True),
         "--results-dir",
@@ -465,9 +521,11 @@ def unit_files(results_dir: Path, unit: str) -> UnitFiles:
     )
 
 
-def aggregate_files(results_dir: Path, group: str) -> AggregateFiles:
+def aggregate_files(results_dir: Path, taskgroup: str) -> AggregateFiles:
     results_dir = Path(results_dir)
-    return AggregateFiles(results=results_dir / f"{group}.json", log=results_dir / f"{group}.log")
+    return AggregateFiles(
+        results=results_dir / f"{taskgroup}.json", log=results_dir / f"{taskgroup}.log"
+    )
 
 
 def check_fingerprint(plan: Plan, results_dir: Path, *, force: bool = False) -> bool:
@@ -520,7 +578,7 @@ def write_unit_results(results: Mapping[str, Any], results_dir: Path, unit: str)
 
 
 def write_aggregate_results(
-    results: Mapping[str, Any], results_dir: Path, group: str
+    results: Mapping[str, Any], results_dir: Path, taskgroup: str
 ) -> AggregateFiles:
     """Dump the whole taskgroup's scores, replacing whatever an earlier aggregate left.
 
@@ -528,7 +586,7 @@ def write_aggregate_results(
     carry the group's own arithmetic — the weighted means and pooled standard errors it pooled
     across the group's members — beside the per-task scores they were pooled from.
     """
-    files = aggregate_files(results_dir, group)
+    files = aggregate_files(results_dir, taskgroup)
     scores = dict(results)
     scores.pop("samples", None)
     _replace_with_json(files.results, scores)
