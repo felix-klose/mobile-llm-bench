@@ -1,6 +1,8 @@
 import os
 import subprocess
 import sys
+import tomllib
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,7 @@ from mobile_llm_bench.run import (
 )
 
 SRC = Path(__file__).resolve().parents[1] / "src"
+ROOT = SRC.parent
 
 
 def dry_run(capsys, *args):
@@ -143,6 +146,16 @@ def test_a_unit_that_cannot_be_evaluated_fails_the_run_and_names_the_task_it_got
     assert str(log) in err
     assert "mobile_llm_bench.unit" in err, "the failure has to be re-runnable by hand"
     assert not list((tmp_path / "results").rglob("leaderboard_bbh.json"))
+
+
+def test_the_package_installs_the_console_script():
+    """Read from pyproject: an editable install leaves an egg-info in the root that shadows the
+    installed distribution's metadata, so `importlib.metadata` cannot answer this from here."""
+    scripts = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["scripts"]
+
+    assert scripts == {"mobile_llm_bench": "mobile_llm_bench.cli:main"}
+    module, _, attribute = scripts["mobile_llm_bench"].partition(":")
+    assert getattr(import_module(module), attribute) is main
 
 
 def test_the_module_entry_point_plans_without_a_cuda_device():

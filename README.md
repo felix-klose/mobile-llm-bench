@@ -42,8 +42,12 @@ evaluation unit at a time, each in a process of its own, over one shared respons
 aggregate step that reports the harness's own scores. Plan a run before committing hours to it:
 
 ```bash
-python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit --dry-run
+mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit --dry-run
 ```
+
+The `mobile_llm_bench` command is installed with the package; `python -m mobile_llm_bench` is the
+same entry point, and is what a run's failing child processes quote, since they are launched as
+modules and need nothing on `PATH`.
 
 `--dry-run` prints the results directory, the model args the `hf-bnb` runner will receive and the
 evaluation units, without a CUDA device, a weight load or a dataset download. The unit list is read
@@ -74,7 +78,7 @@ interrupted or extended run pays only for what it has not got.
 both `run` and `aggregate`:
 
 ```bash
-python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit --verbose
+mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit --verbose
 ```
 
 Progress bars redraw in place on a terminal; where the console cannot redraw — a pipe, a file — they
@@ -97,7 +101,7 @@ never appended to, so running the step again reports the same numbers. It can al
 against a directory a run already filled:
 
 ```bash
-python -m mobile_llm_bench aggregate --model Qwen/Qwen2.5-0.5B --precision 4bit
+mobile_llm_bench aggregate --model Qwen/Qwen2.5-0.5B --precision 4bit
 ```
 
 A run narrowed to some of the taskgroup's units with `--tasks` has no aggregate step, and the step
@@ -106,7 +110,7 @@ covers, and scoring the group as a whole would generate the responses of the uni
 `--tasks` run that names every unit is the whole taskgroup again, and ends with the step.
 
 ```bash
-python -m mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit
+mobile_llm_bench run --model Qwen/Qwen2.5-0.5B --precision 4bit
 ```
 
 ## Tests

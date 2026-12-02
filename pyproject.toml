@@ -37,6 +37,12 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
 
+# The children a run spawns are launched as modules (`python -m mobile_llm_bench.unit`), so they
+# need nothing on PATH; only the top-level command is installed as a script, under the name the
+# parser already reports as its `prog`.
+[project.scripts]
+mobile_llm_bench = "mobile_llm_bench.cli:main"
+
 [tool.uv.sources]
 lm-eval-bnb = { path = "plugins/lm-eval-bnb", editable = true }
 
