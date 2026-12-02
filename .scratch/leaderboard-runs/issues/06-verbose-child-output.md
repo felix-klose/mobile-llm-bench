@@ -40,3 +40,18 @@ the harness's own `setup_logging()`, exactly as `lm-eval`'s entry point does, at
 level. `LMEVAL_LOG_LEVEL` still overrides it and `--verbose` still changes only what is shown. A watched run also says so up front
 (`verbose: echoing what each child says, on stderr`): a run whose units are all already evaluated
 spawns nothing, so the flag would otherwise be indistinguishable from having been forgotten.
+
+**Review round, answered on this branch:** the two-axis review confirmed two defects and dismissed
+two. Confirmed and fixed: a read could end in the middle of a multi-byte character and mangle it in
+both log and console, so the stream is now decoded incrementally; and a child's line that it had not
+finished when a bar began drawing was taken by the redraw, so a redraw now finalises a pending line
+the child started before it. Confirmed and fixed with them: an interrupted child is killed and its
+pipe drained, so `Ctrl-C` leaves a log holding what the child had written rather than nothing. The
+review also found the two gaps in this ticket's own checklist — nothing demonstrated `-v` through a
+unit retried as its children, and nothing exercised interruption — both now covered by tests.
+Dismissed, with the reasoning recorded: nested bars do keep one line each, and a record the child
+*terminated* survives a mid-bar redraw. What remains genuinely out of reach: a child's text written
+after a redraw without a newline in between cannot be told apart from the redraw itself, so that line
+keeps the merged text — exactly what a terminal shows. The glossary's **child log** now says what the
+file holds instead of claiming "everything".
+

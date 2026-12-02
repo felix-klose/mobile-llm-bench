@@ -291,6 +291,29 @@ def test_the_aggregate_command_shows_what_its_child_says_only_when_asked(
     assert seen[1] is not None
 
 
+def test_an_interrupted_run_exits_130_and_says_where_what_it_got_is(tmp_path, capsys, monkeypatch):
+    def interrupted(plan, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("mobile_llm_bench.cli.run_benchmark", interrupted)
+
+    exit_code = main(
+        [
+            "run",
+            "--model",
+            "Qwen/Qwen2.5-0.5B",
+            "--precision",
+            "4bit",
+            "--results-root",
+            str(tmp_path),
+        ]
+    )
+    err = capsys.readouterr().err
+
+    assert exit_code == 130
+    assert "keeps what was answered" in err
+
+
 def test_a_run_with_nothing_left_to_evaluate_succeeds(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(
         "mobile_llm_bench.cli.run_benchmark",

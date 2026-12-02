@@ -44,8 +44,9 @@ carries no identity of the **target model** or precision that filled it.
 _Avoid_: results cache, sample store
 
 **Child log**:
-The file a **benchmark run** keeps of everything one child process said while it evaluated, with a
-progress bar's redraws collapsed to where the bar ended up, so the log reads as lines rather than as
+The file a **benchmark run** keeps of what one child process said, whether that process was spawned
+for an **evaluation unit** or for the **aggregate step**: the lines it wrote, with a progress bar's
+redraws collapsed into the single line that bar occupies, so the log reads as lines rather than as
 one line rewritten thousands of times.
 _Avoid_: unit log, task log, harness log
 

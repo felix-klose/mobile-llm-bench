@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from mobile_llm_bench.plan import unit_children
 
@@ -484,30 +485,47 @@ def _spawn(
     can feed the log and, when someone asked to watch, the console.
     """
     kept = _ChildLog(log)
-    child = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=dict(environment),
-        # Unbuffered, so `read` hands over what has arrived instead of waiting for a full buffer.
-        bufsize=0,
-    )
+    child: subprocess.Popen[bytes] | None = None
+    # A read can end in the middle of a character, so the decoding carries bytes over between reads.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def take(said: str) -> None:
+        kept.feed(said)
+        if echo is not None:
+            echo(said)
+
+    def read_to_the_end(pipe: BinaryIO) -> None:
+        for chunk in iter(lambda: pipe.read(_READ_SIZE), b""):
+            take(decoder.decode(chunk))
+        take(decoder.decode(b"", final=True))
+
     try:
+        child = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=dict(environment),
+            # Unbuffered, so `read` hands over what has arrived instead of waiting for a full buffer.
+            bufsize=0,
+        )
         assert child.stdout is not None
-        for chunk in iter(lambda: child.stdout.read(_READ_SIZE), b""):
-            said = chunk.decode("utf-8", "replace")
-            kept.feed(said)
-            if echo is not None:
-                echo(said)
+        read_to_the_end(child.stdout)
     except BaseException:
-        # Ctrl-C reaches the child through the terminal too; killing it here means the parent never
-        # waits on a child that carried on. The cache keeps whatever it had already answered.
-        child.kill()
+        # Ctrl-C reaches the child through the terminal too. Killing it means the parent never waits
+        # on a child that carried on, and draining the pipe keeps what it had already written: that
+        # is the record of how far it got, and the cache keeps whatever it answered.
+        if child is not None:
+            child.kill()
+            if child.stdout is not None:
+                read_to_the_end(child.stdout)
         raise
     finally:
-        child.wait()
-        assert child.stdout is not None
-        child.stdout.close()
+        if child is not None:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+            if child.stdout is not None:
+                child.stdout.close()
         kept.close()
     return child.returncode
 
@@ -517,48 +535,56 @@ class _ChildLog:
 
     The harness draws its progress bars on stderr with a carriage return per refresh, so a
     redirected stream is a single line carrying thousands of redraws of the same bar. A run of them
-    is kept as its last one: where a bar ended up, not every step it took to get there. The log is
-    written as it arrives, so a run that is being watched can be read while it happens.
+    is kept as its last one: where a bar ended up, not every step it took to get there. The line is
+    rewritten in place as the bar draws, so a log read while the unit runs is never blank.
     """
 
     def __init__(self, path: Path) -> None:
         # Binary, so that rewriting a line can seek and truncate by exact byte offset.
         self._stream = path.open("wb")
-        # The redraw a carriage return closed, and the text written since: whichever of the two is
-        # nearer the end of the line is what the line became.
-        self._bar: str | None = None
-        self._text = ""
-        # Where the line a bar keeps rewriting starts, and `None` once that line is a real one.
+        # What has arrived since the last separator, and whether a carriage return started it: a
+        # bar's redraw, which supersedes the one before it, or the child's own text, which becomes a
+        # line of its own.
+        self._pending = ""
+        self._redrawing = False
+        # Where the line a bar occupies at the end of the log starts, while it occupies one.
         self._mark: int | None = None
 
     def feed(self, said: str) -> None:
         for piece in _SEPARATOR.split(said):
             if piece == "\r":
-                # A redraw supersedes the one before it, so only the newest is worth keeping.
-                self._bar, self._text = self._text, ""
-                if self._bar:
-                    self._show()
+                self._end_redraw()
             elif piece == "\n":
-                self._write_line()
+                self._end_line()
             elif piece:
-                self._text += piece
-                if self._bar is not None:
-                    self._show()
+                self._pending += piece
+                if self._redrawing:
+                    self._replace(self._pending)
 
     def close(self) -> None:
-        # A child that died mid-bar never closed its line, and that last redraw is what the log has
-        # to show for the progress it made.
-        if self._bar is not None or self._text:
-            self._write_line()
+        # A child that died mid-line never ended it, and what it had written last is what the log
+        # has to show for it.
+        if self._pending:
+            self._end_line()
         self._stream.close()
 
-    def _show(self) -> None:
-        """Keep the line the log ends with current, so a run being watched can be read."""
-        self._replace(self._text or self._bar or "")
+    def _end_redraw(self) -> None:
+        """Close the redraw a carriage return ends, and start the line the next one replaces."""
+        if self._redrawing and self._pending:
+            # A redraw supersedes the one before it, so only where the bar ended up is worth keeping.
+            self._replace(self._pending)
+        elif self._pending:
+            # The child wrote this without ending the line, and a redraw must not take it with it.
+            self._start_line(self._pending)
+        self._pending, self._redrawing = "", True
 
-    def _write_line(self) -> None:
-        line = self._text or self._bar or ""
-        self._bar, self._text = None, ""
+    def _end_line(self) -> None:
+        """End the child's own line, holding whatever the line ended up with."""
+        self._start_line(self._pending)
+        self._pending, self._redrawing, self._mark = "", False, None
+
+    def _start_line(self, line: str) -> None:
+        """Write `line` after everything the log holds, taking over any bar line at the end."""
         self._replace(line)
         self._mark = None
 

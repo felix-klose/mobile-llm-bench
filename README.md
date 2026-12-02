@@ -52,10 +52,11 @@ from the installed harness's own `leaderboard` group, so it cannot drift from wh
 Without `--dry-run` the run evaluates every unit, each in a process of its own, one
 `simple_evaluate(tasks=[unit])` call per process, all sharing the response cache in
 `<results-dir>/responses_rank0.db`. A finished unit leaves `<unit>.json`, `<unit>.samples.jsonl` and
-`<unit>.log`, its **child log**: everything that unit's process said, with the harness's progress
+`<unit>.log`, its **child log**: what that process said, line by line, with the harness's progress
 bars collapsed to where each bar ended up, so the file reads as lines instead of as one line its
 process rewrote thousands of times. The log is written as the child talks, so it can be tailed while
-the unit runs, and it ends with the bar currently in progress. Each child configures the harness's
+the unit runs, and it ends with the bar currently in progress — an interrupted unit leaves whatever
+it had written, because the parent drains the child's output before closing the log. Each child configures the harness's
 own logging at the harness's default level, the way `lm-eval`'s own entry point does: unconfigured,
 every record below `WARNING` is dropped and a log would hold little but progress bars. `run.json` records what filled the directory. A unit that cannot
 be evaluated stops the run with a non-zero exit code, naming the unit, its log and the command that

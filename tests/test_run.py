@@ -369,6 +369,119 @@ def test_the_log_says_what_a_child_is_doing_while_it_is_still_running(tmp_path, 
     assert "bar 1/9" in said, "so does the state of the bar it is in the middle of drawing"
 
 
+HALF_LINE_CHILD = """\
+import json, os, sys, time
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+task, results = args["--task"], args["--results-dir"]
+# The child's own text, with the line it started still unfinished when a bar begins drawing.
+sys.stderr.write("half a line a person needs")
+sys.stderr.flush()
+for redraw in (" 33%|###      | 1/3", " 66%|######   | 2/3", "100%|##########| 3/3"):
+    sys.stderr.write("\\r" + redraw)
+    sys.stderr.flush()
+sys.stderr.write("\\n")
+with open(os.path.join(results, task + ".json"), "w", encoding="utf-8") as written:
+    json.dump({"results": {task: {"name": task}}}, written)
+"""
+
+
+def test_a_line_the_child_had_not_finished_survives_a_bar(tmp_path):
+    script = tmp_path / "half_line_child.py"
+    script.write_text(HALF_LINE_CHILD)
+    plan = a_plan(tmp_path, units=("leaderboard_bbh",))
+
+    run_benchmark(
+        plan,
+        child_command=lambda plan, unit: [
+            sys.executable,
+            str(script),
+            "--task",
+            unit,
+            "--results-dir",
+            str(plan.results_dir),
+        ],
+    )
+
+    lines = (plan.results_dir / "leaderboard_bbh.log").read_text().splitlines()
+    assert "half a line a person needs" in lines, "a redraw must not take it with it"
+    assert lines[-1] == "100%|##########| 3/3"
+
+
+SPLIT_CHARACTER_CHILD = """\
+import os, sys, time
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+task, results = args["--task"], args["--results-dir"]
+# One character written a byte at a time, so a read can end in the middle of it.
+for byte in "\\u2588".encode():
+    sys.stderr.buffer.write(bytes([byte]))
+    sys.stderr.buffer.flush()
+    time.sleep(0.02)
+sys.stderr.write("\\ndone\\n")
+sys.stderr.flush()
+with open(os.path.join(results, task + ".json"), "w", encoding="utf-8") as written:
+    written.write('{"results": {}}')
+"""
+
+
+def test_a_character_split_between_reads_survives_the_log(tmp_path):
+    script = tmp_path / "split_character_child.py"
+    script.write_text(SPLIT_CHARACTER_CHILD)
+    plan = a_plan(tmp_path, units=("leaderboard_bbh",))
+
+    run_benchmark(
+        plan,
+        child_command=lambda plan, unit: [
+            sys.executable,
+            str(script),
+            "--task",
+            unit,
+            "--results-dir",
+            str(plan.results_dir),
+        ],
+    )
+
+    log = (plan.results_dir / "leaderboard_bbh.log").read_text()
+    assert "\u2588\ndone" in log, "a character is not a read's business"
+    assert "\ufffd" not in log, "no replacement characters may be invented at a chunk boundary"
+
+
+INTERRUPTING_CHILD = """\
+import os, signal, sys, time
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+sys.stderr.write("started work\\n")
+sys.stderr.flush()
+# What Ctrl-C in the terminal does, mid-unit: the signal reaches the parent that spawned this child.
+time.sleep(0.2)
+os.kill(os.getppid(), signal.SIGINT)
+time.sleep(60)
+"""
+
+
+def test_an_interrupted_run_keeps_what_the_child_had_said(tmp_path):
+    script = tmp_path / "interrupting_child.py"
+    script.write_text(INTERRUPTING_CHILD)
+    plan = a_plan(tmp_path, units=("leaderboard_bbh",))
+    log = unit_files(plan.results_dir, "leaderboard_bbh").log
+
+    with pytest.raises(KeyboardInterrupt):
+        run_benchmark(
+            plan,
+            child_command=lambda plan, unit: [
+                sys.executable,
+                str(script),
+                "--task",
+                unit,
+                "--results-dir",
+                str(plan.results_dir),
+            ],
+        )
+
+    assert "started work" in log.read_text(), "the log is all an interrupted run leaves behind"
+
+
 def test_watching_a_run_shows_what_a_child_says_as_it_says_it(bar_child, tmp_path):
     plan = a_plan(tmp_path)
     said = []
@@ -379,6 +492,47 @@ def test_watching_a_run_shows_what_a_child_says_as_it_says_it(bar_child, tmp_pat
     assert "\r" in stream, "the console gets a bar verbatim, so a terminal can redraw it in place"
     assert "100%|##########| 3/3" in stream
     assert "pretending to evaluate leaderboard_bbh" in stream
+
+
+RETRY_CHILD = """\
+import json, os, sys
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+task, results = args["--task"], args["--results-dir"]
+sys.stderr.write(f"saying hello from {task}\\n")
+sys.stderr.flush()
+if task == "leaderboard_bbh":
+    sys.exit(137)
+with open(os.path.join(results, task + ".json"), "w", encoding="utf-8") as written:
+    json.dump({"results": {task: {"name": task}}}, written)
+"""
+
+
+def test_watching_a_run_follows_a_unit_retried_as_its_children(tmp_path, children_of):
+    """A unit that dies is retried as its children, and each attempt is watched as it happens."""
+    children_of["leaderboard_bbh"] = ("leaderboard_bbh_causal_judgement",)
+    script = tmp_path / "retry_child.py"
+    script.write_text(RETRY_CHILD)
+    plan = a_plan(tmp_path, tasks=("leaderboard_bbh",))
+    said = []
+
+    outcome = run_benchmark(
+        plan,
+        child_command=lambda plan, unit: [
+            sys.executable,
+            str(script),
+            "--task",
+            unit,
+            "--results-dir",
+            str(plan.results_dir),
+        ],
+        echo=said.append,
+    )
+
+    assert outcome.failure is None
+    stream = "".join(said)
+    assert "saying hello from leaderboard_bbh\n" in stream
+    assert "saying hello from leaderboard_bbh_causal_judgement\n" in stream
 
 
 def test_a_failed_unit_fails_the_run_and_names_itself(stub_child, tmp_path, monkeypatch):
