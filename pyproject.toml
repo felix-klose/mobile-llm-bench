@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mobile-llm-bench"
+version = "0.1.0"
+description = "Benchmarks language models targeted at mobile devices, at reduced precision, on a CUDA host"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # Model plugins landed after the last PyPI release (0.4.14 exists only on git), and the single
+    # PyPI version above that floor, 0.5.0.dev1, predates plugin discovery. Pinned to a commit so
+    # scores stay comparable across machines and across time.
+    "lm-eval @ git+https://github.com/EleutherAI/lm-evaluation-harness@d6de81643928d653435c431bae19945d41d32520",
+    "lm-eval-bnb",
+    # The harness keeps these in its `hf` extra and imports accelerate at module scope, so they are
+    # pinned here rather than left to that extra (which would also drag in peft, unused here).
+    "transformers>=5.0",
+    "accelerate>=1.1.0",
+    # Same floor transformers enforces (BITSANDBYTES_MIN_VERSION).
+    "bitsandbytes>=0.46.1",
+    "torch>=2.6",
+]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.6"]
+
+[tool.uv.sources]
+lm-eval-bnb = { path = "plugins/lm-eval-bnb", editable = true }
+
+# This project is an environment manifest, not an importable package: it pins what a benchmark run
+# executes. Benchmark code added later belongs under src/mobile_llm_bench/.
+[tool.setuptools]
+packages = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

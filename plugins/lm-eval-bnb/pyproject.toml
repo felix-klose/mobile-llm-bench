@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lm-eval-bnb"
+version = "0.1.0"
+description = "lm-eval runner that turns the legacy load_in_4bit/load_in_8bit arguments into a BitsAndBytes quantization config"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "transformers>=4.45",
+    # The harness imports accelerate at the top of lm_eval/models/huggingface.py but only declares it
+    # in its `hf` extra, so a bare `pip install git+...lm-evaluation-harness` omits it and the
+    # plugin's entry point fails to import.
+    "accelerate>=0.26.0",
+    "bitsandbytes>=0.46.1",
+    "torch",
+]
+
+# `lm-eval` is deliberately not a dependency. The only release that supports model plugins is
+# 0.4.14, which exists on git but not on PyPI, and the single PyPI version satisfying a `>=0.4.14`
+# floor is 0.5.0.dev1 — a snapshot that predates plugin entry points. Declaring the dependency
+# therefore either installs a harness that cannot see this plugin, or makes resolution fail even
+# when a correct harness is already installed. Install the harness from source instead; the plugin
+# reports an actionable error if the installed one is too old.
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.entry-points."lm_eval.models"]
+hf-bnb = "lm_eval_bnb.models.hf_bnb:HFBitsAndBytesLM"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
