@@ -16,8 +16,29 @@ A language model whose size or precision suits mobile inference, and which is th
 _Avoid_: mobile model, edge model
 
 **Benchmark run**:
-One evaluation of a **target model** at an explicitly chosen precision.
+One evaluation of a **target model** at one **precision label**, executed as a sequence of
+**evaluation units** followed by an **aggregate step**.
 _Avoid_: experiment, job, test
+
+**Evaluation unit**:
+One member of a **benchmark run**'s taskgroup, evaluated by a process of its own so that a long
+run can resume and survive a crash.
+_Avoid_: shard, chunk, sub-run, subtask
+
+**Aggregate step**:
+The closing phase of a **benchmark run**, in which the whole taskgroup is scored again with every
+response served from the **response cache**, producing the numbers that are reported.
+_Avoid_: final pass, rollup, merge
+
+**Response cache**:
+A store of model responses keyed by the request that produced them and by nothing else, so it
+carries no identity of the **target model** or precision that filled it.
+_Avoid_: results cache, sample store
+
+**Precision label**:
+The `4bit` or `8bit` name a **benchmark run** is filed under, which records its precision without
+describing its **quantization configuration**.
+_Avoid_: precision, quant level, mode
 
 **Runner**:
 The named implementation that performs inference during a **benchmark run**. A run's arithmetic
