@@ -51,7 +51,32 @@ def test_a_unit_is_one_evaluation_call_on_the_planned_runner(harness, tmp_path):
     assert len(harness) == 1
     assert harness[0]["model"] == "hf-bnb"
     assert harness[0]["tasks"] == ["leaderboard_bbh"]
-    assert harness[0]["model_args"] == MODEL_ARGS
+    assert harness[0]["model_args"] == {
+        "pretrained": "Qwen/Qwen2.5-0.5B",
+        "load_in_4bit": True,
+    }
+
+
+def test_model_arguments_reach_the_runner_with_the_types_the_harness_infers(harness, tmp_path):
+    """A run records its model arguments as the strings they were written as, and the harness
+    forwards a dict to the runner without typing it: a numeric knob would arrive as a string, and
+    `max_length` is used as arithmetic rather than as text."""
+    evaluate_unit(
+        task="leaderboard_bbh",
+        model_args={
+            **MODEL_ARGS,
+            "max_length": "32768",
+            "batch_size": "8",
+            "dtype": "bfloat16",
+        },
+        results_dir=tmp_path,
+    )
+
+    model_args = harness[0]["model_args"]
+    assert model_args["max_length"] == 32768
+    assert model_args["batch_size"] == 8
+    # Nothing numeric here, so the value the user wrote is the value the runner gets.
+    assert model_args["dtype"] == "bfloat16"
 
 
 def test_a_units_responses_are_cached_inside_the_results_directory(harness, tmp_path):

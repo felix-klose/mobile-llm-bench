@@ -40,6 +40,7 @@ request it issues was already answered by a unit. Scores come from the harness, 
 | 12 | The aggregate pass replaces its results file through the child's own atomic write, only once the new pass succeeds; a pass that dies leaves the earlier one's file in place | A failed re-run must not take the last good scores with it, and the file stays valid for as long as the fingerprint describes the directory. |
 | 13 | A child's output is read by the parent, decoded incrementally so a character split between reads survives, and written to the child log as it arrives with the line a progress bar occupies rewritten in place; `-v/--verbose` echoes the same stream to stderr, and an interrupted child is killed and drained so its log keeps what it had written | The harness redraws a bar with a carriage return per refresh, so a redirected log is one line rewritten thousands of times, and a log written only when a child exits cannot be read while it runs. Watching a multi-hour unit is a viewing choice, not a logging one: the console gets the bytes verbatim (a terminal redraws the bar in place, a redirected one gets lines), while the log keeps one line per bar holding its current state. Each child also configures the harness's logging at the harness's own default level, since records below `WARNING` are otherwise dropped and there would be almost nothing to show or keep |
 | 14 | Log level stays the harness's, not the flag's: `--verbose` never changes what is written, and `LMEVAL_LOG_LEVEL` is how a run asks for more | One flag with two meanings is how a log and a console come to disagree about the same run |
+| 15 | Model arguments keep the string form they were written in, in `run.json` and in the child command, and the child types them with the harness's own `handle_arg_string` at the moment it calls `simple_evaluate` | The harness infers a value's type only on its own `key=value` path; a **dict** of model arguments is forwarded to the **runner** as given, so `max_length=32768` arrived as a string and its batch-size detection sliced with it. Typing at the boundary fixes every knob at once, keeps directories fingerprinted before this rule readable, and leaves quoting (`max_length="32768"`) as the way to force a string, as it is on the harness's command line |
 
 Granular differences between 4-bit and 8-bit configurations are deliberately absent from the layout:
 two runs differing only in `bnb_4bit_quant_type` share a directory and the fingerprint decides
@@ -95,7 +96,9 @@ from the return value with `handle_non_serializable`.
   rather than sanitised: a benchmark run only ever names hub ids or local paths that live under
   the root.
 - Resolved `model_args` = `{"pretrained": model, "load_in_4bit": "true"}` (or `load_in_8bit`)
-  merged with the `--model-args` passthrough; the runner is always `hf-bnb`.
+  merged with the `--model-args` passthrough; the runner is always `hf-bnb`. Values stay strings
+  all the way to the child, which types them through the harness's parser before evaluating
+  (decision 15).
 - Child invocation is a module entry point taking `--task` and the same model-args JSON, so a unit
   can be re-run by hand exactly as the parent ran it.
 - `limit`, `samples` and `gen_kwargs` are not inferred; anything the leaderboard sets (num_fewshot

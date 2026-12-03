@@ -28,7 +28,8 @@ def test_the_aggregate_pass_is_one_evaluation_call_on_the_whole_group(harness, t
     assert len(harness) == 1
     assert harness[0]["model"] == "hf-bnb"
     assert harness[0]["tasks"] == ["leaderboard"]
-    assert harness[0]["model_args"] == MODEL_ARGS
+    # The same arguments a unit was run with, read the way the harness reads them.
+    assert harness[0]["model_args"] == {"pretrained": "Qwen/Qwen2.5-0.5B", "load_in_4bit": True}
 
 
 def test_the_aggregate_pass_answers_from_the_runs_own_cache(harness, tmp_path):

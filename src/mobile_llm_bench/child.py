@@ -38,7 +38,7 @@ def evaluate_over_cache(
 
     results = simple_evaluate(
         model=RUNNER,
-        model_args=dict(model_args),
+        model_args=typed_model_args(model_args),
         tasks=list(tasks),
         use_cache=str(cache_prefix(results_dir)),
         log_samples=log_samples,
@@ -46,6 +46,20 @@ def evaluate_over_cache(
     if results is None:
         raise RuntimeError(f"{', '.join(tasks)} produced no results in this process")
     return results
+
+
+def typed_model_args(model_args: Mapping[str, str]) -> dict[str, Any]:
+    """The run's model arguments as the harness's own `key=value` parser would read them.
+
+    A run records its model arguments as the strings it was given, and hands them over as a dict —
+    which the harness forwards to the runner without typing it. Only its `key=value` path infers
+    types, so a numeric knob such as `max_length=32768` would otherwise reach the runner as a string
+    and be used as arithmetic. Quoting a value (`max_length="32768"`) still forces a string, as it
+    does on the harness's command line.
+    """
+    from lm_eval.utils import handle_arg_string
+
+    return {name: handle_arg_string(value) for name, value in model_args.items()}
 
 
 def child_parser(
